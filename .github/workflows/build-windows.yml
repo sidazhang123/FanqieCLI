@@ -1,0 +1,102 @@
+name: Build Windows EXE
+
+on:
+  workflow_run:
+    workflows: [ "Sync upstream" ]
+    types: [ completed ]
+  push:
+    branches: [ main ]
+    paths:
+      - 'patches/**'
+      - '.github/workflows/build-windows.yml'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: '强制重新构建（忽略已构建标记）'
+        required: false
+        default: 'false'
+        type: boolean
+
+jobs:
+  build:
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 读取版本号
+        id: version
+        shell: bash
+        run: |
+          V=$(grep -m1 '^version' Cargo.toml | sed 's/version = "\(.*\)"/\1/')
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "版本号 = $V"
+
+      - name: 判断是否已构建
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: .built-marker
+          key: fanqie-win-${{ github.sha }}-${{ hashFiles('patches/windows-build.patch') }}
+
+      - name: 计算跳过标志
+        id: decide
+        shell: pwsh
+        run: |
+          $force = "${{ inputs.force }}" -eq "true"
+          if ("${{ steps.cache.outputs.cache-hit }}" -eq "true" -and -not $force) {
+            "skip=true" >> $env:GITHUB_OUTPUT
+          } else {
+            "skip=false" >> $env:GITHUB_OUTPUT
+          }
+
+      - name: 已构建则跳过
+        if: steps.decide.outputs.skip == 'true'
+        run: Write-Host "::notice::该提交已构建过，跳过"
+
+      - name: 应用 Windows 补丁
+        if: steps.decide.outputs.skip == 'false'
+        shell: bash
+        run: git apply patches/windows-build.patch
+
+      - name: 安装 Rust 工具链
+        if: steps.decide.outputs.skip == 'false'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: 编译
+        if: steps.decide.outputs.skip == 'false'
+        run: cargo build --release --target x86_64-pc-windows-msvc
+
+      - name: 重命名产物（带版本号）
+        if: steps.decide.outputs.skip == 'false'
+        shell: bash
+        run: |
+          V="${{ steps.version.outputs.version }}"
+          cp "target/x86_64-pc-windows-msvc/release/fq.exe" "fq-${V}-windows-x86_64.exe"
+          ls -la "fq-${V}-windows-x86_64.exe"
+
+      - name: 上传 artifact
+        if: steps.decide.outputs.skip == 'false'
+        uses: actions/upload-artifact@v4
+        with:
+          name: fq-${{ steps.version.outputs.version }}-windows-x86_64
+          path: fq-${{ steps.version.outputs.version }}-windows-x86_64.exe
+
+      - name: 写已构建标记
+        if: steps.decide.outputs.skip == 'false'
+        run: |
+          New-Item -ItemType Directory -Force -Path .built-marker | Out-Null
+          Set-Content -Path .built-marker/built.txt -Value "${{ github.sha }}"
+
+      - name: 发布 Release
+        if: steps.decide.outputs.skip == 'false'
+        uses: softprops/action-gh-release@v2
+        continue-on-error: true
+        with:
+          tag_name: win-${{ github.sha }}
+          name: fq v${{ steps.version.outputs.version }} · win-${{ github.sha }}
+          files: fq-${{ steps.version.outputs.version }}-windows-x86_64.exe
+          generate_release_notes: false

@@ -1,0 +1,2 @@
+# 补丁文件必须保持 LF 行尾，否则跨平台 git apply 会失败
+*.patch -text

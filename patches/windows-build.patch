@@ -1,0 +1,112 @@
+diff --git a/src/audio.rs b/src/audio.rs
+index 17fd44c..1893198 100644
+--- a/src/audio.rs
++++ b/src/audio.rs
+@@ -707,11 +707,7 @@ pub fn post_process(
+         if verbose {
+             crate::util::note(&format!("  [verbose] post-process: {}", cmd));
+         }
+-        match std::process::Command::new("sh")
+-            .arg("-c")
+-            .arg(&cmd)
+-            .output()
+-        {
++        match crate::util::run_shell(&cmd) {
+             Ok(out) if out.status.success() => true,
+             Ok(out) => {
+                 crate::util::note(&format!(
+diff --git a/src/imgtool.rs b/src/imgtool.rs
+index 124a6b9..b9f07df 100644
+--- a/src/imgtool.rs
++++ b/src/imgtool.rs
+@@ -13,8 +13,13 @@ pub fn img_tool() -> Option<&'static str> {
+     static T: OnceLock<Option<&'static str>> = OnceLock::new();
+     *T.get_or_init(|| {
+         for cand in ["timg", "chafa", "viu", "catimg"] {
+-            let ok = std::process::Command::new("which")
+-                .arg(cand)
++            // 探测命令跨平台：Windows 用 `where`，Unix 用 `which`。
++            #[cfg(windows)]
++            let mut probe = std::process::Command::new("where");
++            #[cfg(not(windows))]
++            let mut probe = std::process::Command::new("which");
++            probe.arg(cand);
++            let ok = probe
+                 .stdout(std::process::Stdio::null())
+                 .stderr(std::process::Stdio::null())
+                 .status()
+diff --git a/src/main.rs b/src/main.rs
+index 5747dd4..8d2f273 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -1374,11 +1374,7 @@ fn dispatch_custom(args: Vec<String>, cfg: &Config) {
+         if cfg.verbose {
+             eprintln!("  [verbose] exec: {}", cmd_str);
+         }
+-        match std::process::Command::new("sh")
+-            .arg("-c")
+-            .arg(&cmd_str)
+-            .output()
+-        {
++        match crate::util::run_shell(&cmd_str) {
+             Ok(out) => {
+                 print!("{}", String::from_utf8_lossy(&out.stdout));
+                 if !out.status.success() {
+diff --git a/src/types.rs b/src/types.rs
+index 53a08b1..16e2fc5 100644
+--- a/src/types.rs
++++ b/src/types.rs
+@@ -260,10 +260,26 @@ impl Config {
+ 
+ pub fn get_home() -> PathBuf {
+     if let Ok(h) = std::env::var("HOME") {
+-        PathBuf::from(h)
+-    } else {
+-        PathBuf::from(".")
++        if !h.trim().is_empty() {
++            return PathBuf::from(h);
++        }
++    }
++    // Windows 无 HOME（Git Bash 下 HOME 可能指向虚拟路径），回退 USERPROFILE / HOMEDRIVE+HOMEPATH。
++    #[cfg(windows)]
++    {
++        if let Ok(p) = std::env::var("USERPROFILE") {
++            if !p.trim().is_empty() {
++                return PathBuf::from(p);
++            }
++        }
++        if let (Ok(d), Ok(p)) = (std::env::var("HOMEDRIVE"), std::env::var("HOMEPATH")) {
++            let joined = format!("{d}{p}");
++            if !joined.trim().is_empty() {
++                return PathBuf::from(joined);
++            }
++        }
+     }
++    PathBuf::from(".")
+ }
+ 
+ pub fn sanitize_filename(s: &str) -> String {
+diff --git a/src/util.rs b/src/util.rs
+index 5a4c5e6..477970b 100644
+--- a/src/util.rs
++++ b/src/util.rs
+@@ -17,6 +17,19 @@ pub fn init_color() {
+     COLOR_ON.store(!off, Ordering::Relaxed);
+ }
+ 
++/// 跨平台执行 shell 命令：Windows 用 `cmd /C`，Unix 用 `sh -c`。
++/// 用于 config.ini 自定义命令与音频后处理模板等用户提供的 shell 片段。
++pub fn run_shell(cmd: &str) -> std::io::Result<std::process::Output> {
++    #[cfg(windows)]
++    {
++        std::process::Command::new("cmd").args(["/C", cmd]).output()
++    }
++    #[cfg(not(windows))]
++    {
++        std::process::Command::new("sh").args(["-c", cmd]).output()
++    }
++}
++
+ /// 语义色（Display：开关关闭时输出空串），format 里按原写法 `{CYAN}` 使用。
+ #[derive(Clone, Copy)]
+ pub struct Color(&'static str);
