@@ -2,8 +2,10 @@ name: Sync upstream
 
 on:
   schedule:
-    # 每天 UTC 01:00（北京时间 09:00）检查一次上游
-    - cron: '0 1 * * *'
+    # 每 6 小时检查一次上游，分钟偏移取 23 以避开整点
+    # （GitHub 官方：整点是 Actions 最高负载时段，schedule 会被延迟甚至直接丢弃）
+    # UTC 01:23 / 07:23 / 13:23 / 19:23 = 北京时间 09:23 / 15:23 / 21:23 / 03:23
+    - cron: '23 */6 * * *'
   workflow_dispatch:
 
 jobs:
@@ -25,14 +27,18 @@ jobs:
       - name: 检查是否有更新
         id: check
         run: |
-          UPSTREAM=$(git rev-parse upstream/main)
-          LOCAL=$(git rev-parse HEAD)
-          echo "upstream = $UPSTREAM"
-          echo "local    = $LOCAL"
-          if [ "$UPSTREAM" != "$LOCAL" ]; then
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-          else
+          echo "upstream = $(git rev-parse upstream/main)"
+          echo "local    = $(git rev-parse HEAD)"
+          echo "落后上游 $(git rev-list --count HEAD..upstream/main) 个提交"
+          # 注意：不能用 HEAD == upstream/main 来判断。
+          # fork 上有本地提交时两者永不相等，会导致每天都误判为“有更新”。
+          # 正确语义：upstream/main 是否已经是 HEAD 的祖先（退出码 0 = 已包含）。
+          if git merge-base --is-ancestor upstream/main HEAD; then
+            echo "已包含上游全部提交，跳过同步"
             echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "上游存在本地未包含的提交，开始合并"
+            echo "changed=true" >> "$GITHUB_OUTPUT"
           fi
 
       - name: 合并上游更新
