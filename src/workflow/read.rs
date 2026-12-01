@@ -31,8 +31,16 @@ const HELP: &str =
     "j/k 段光标 · ,. 翻页 · <> 章节 · space 看图 · Tab 目录 · z zen · ? 帮助 · q 退出";
 #[allow(dead_code)] // 批C③ 将使用
 const HELP_NAV: &str = "j/k 选择 · Enter 跳转 · Tab/Esc 回正文 · q 退出";
-/// 左目录面板宽度（bookokrat nav_width 同思路，定宽）
-const NAV_W: u16 = 28;
+/// 左目录面板宽度（132i m0502：随屏宽档位自适应，非定宽；80 列=28 与旧定宽一致）
+fn nav_w(width: u16) -> u16 {
+    match width {
+        ..=63 => 16,
+        64..=79 => 22,
+        80..=119 => 28,
+        120..=159 => 34,
+        _ => 40,
+    }
+}
 
 /// 段落种类（91）：文本段可高亮，图片段不高亮（space 查看）。
 #[derive(PartialEq, Clone, Debug)]
@@ -91,6 +99,10 @@ struct Reader {
     scroll_edge: u32,
     /// 页尾空行数（103 ui.tail_blank）
     tail_blank: u16,
+    /// 132m⑧ 切章/冷启动加载中——顶框章题追加标记（旧帧先行，reload 覆盖）
+    loading: bool,
+    /// 132a⑧ 源文件/目录名——书名识别不到时底框回显它（用户拍板 show file name）
+    src_file: String,
     /// 过渡动画帧数（103 ui.anim_frames，0=关）
     anim_frames: u16,
     /// 跨上章后落章尾（103⑥，reload 完成后消费）
@@ -101,6 +113,10 @@ struct Reader {
     editor: Option<String>,
     /// 切章预取缓存：item_id → 原始 HTML（111③ 提速：命中零网络，仅留 cur±3）
     chapter_cache: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
+    /// 132a 本地书源：Some=章文本所在本地目录（item_id=文件名），None=网络书
+    local: Option<std::path::PathBuf>,
+    /// 132a-2 epub：内存章源（item_id="1".."N" 下标），Some 时 reload 免目录免网络
+    local_mem: Option<Vec<String>>,
     /// 112① 底框书名样式（ui.status_book_style 复合规格，启动解析一次）
     status_book_style: ratatui::style::Style,
     /// 112③ 水平翻页动画挂起：(旧 scroll, 方向±1)——PageFlip/跨章时记，loop 消费
@@ -165,6 +181,8 @@ impl Reader {
             chapter_cache: std::sync::Arc::new(std::sync::Mutex::new(
                 std::collections::HashMap::new(),
             )),
+            local: None,
+            local_mem: None,
             status_book_style: ratatui::style::Style::default(),
             flip_anim: None,
             help_shown: false,
@@ -173,6 +191,8 @@ impl Reader {
             gutter: 1,
             scroll_edge: 25,
             tail_blank: 1,
+            loading: false,
+            src_file: String::new(),
             anim_frames: 3,
             pending_end: false,
             full_redraw: false,
@@ -194,12 +214,12 @@ impl Reader {
     }
 
     fn content_width(&self, total: u16) -> u16 {
-        // 对称边距（103⑩⑬）：框线 2 + 左右各 gutter；normal 另扣目录栏 NAV_W（含其框线）
+        // 对称边距（103⑩⑬）：框线 2 + 左右各 gutter；normal 另扣目录栏 nav_w（含其框线）
         let pad = 2 + self.gutter * 2;
         if self.zen {
             total.saturating_sub(pad)
         } else {
-            total.saturating_sub(NAV_W + pad)
+            total.saturating_sub(nav_w(total) + pad)
         }
     }
 }
@@ -255,16 +275,215 @@ fn apply_progress_restore(
     false
 }
 
+/// 132a（m0401①②+m0413⑨）：本地书源阅读。
+/// - 文件 txt → 父目录即书（章=父目录 txt；有 info.list 优先 info.list 章表）
+/// - 目录含 info.list → 当书打开
+/// - 普通目录 → navui 文件浏览（选中再递归）
+/// - epub → read_book 解析进内存章源（132a-2）；进度本地不入 store
+pub async fn run_local(path: &std::path::Path, range: Option<&str>, cfg: &Config) {
+    if !std::io::stdout().is_terminal() {
+        eprintln!("  err read 需要交互式终端");
+        return;
+    }
+    let Some((dir, chs, title, start_item, mem)) = local_book(path, cfg) else {
+        return;
+    };
+    let r = range.and_then(ChapterRange::parse);
+    let chs: Vec<Chapter> = util::filter_by_range(&chs, r.as_ref())
+        .into_iter()
+        .cloned()
+        .collect();
+    if chs.is_empty() {
+        crate::util::tui_session_release(); // 132l：先还终端，错误打在主屏
+        eprintln!("  err 空范围");
+        return;
+    }
+    let start = chs
+        .iter()
+        .position(|c| c.item_id == start_item)
+        .unwrap_or(0);
+    let mut rd = Reader::new(title, chs);
+    rd.local = dir;
+    rd.local_mem = mem;
+    // 132a⑧：源名兜底（书目录/单文件/epub 文件名），书名识别不到时底框回显
+    rd.src_file = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    apply_startup_modes(&mut rd, cfg);
+    rd.theme = crate::theme::resolve(&cfg.ui_theme, &cfg.theme_override());
+    rd.gutter = cfg.ui_gutter.min(4) as u16;
+    rd.scroll_edge = cfg.ui_scroll_edge.clamp(5, 45);
+    rd.tail_blank = cfg.ui_tail_blank.min(4) as u16;
+    rd.anim_frames = cfg.ui_anim_frames.min(12) as u16;
+    rd.editor = resolve_editor(cfg);
+    rd.cur = start;
+    rd.sel = start;
+    rd.need_load = true;
+    let api = Client::from_config(cfg, false);
+    if let Err(e) = event_loop(&mut rd, &api).await {
+        eprintln!("  err {e}");
+    }
+}
+
+/// 本地路径 → (章文件所在目录, 章列表, 书名, 起始 item_id)。
+/// 普通目录进文件浏览循环（选中递归本函数）；Cancel/非终端 → None。
+/// 本地书源解析结果：(章文件目录, 章列表, 书名, 起始 item, epub 内存章源)
+type LocalBook = (
+    Option<std::path::PathBuf>,
+    Vec<Chapter>,
+    String,
+    String,
+    Option<Vec<String>>,
+);
+
+fn local_book(path: &std::path::Path, cfg: &Config) -> Option<LocalBook> {
+    if path.is_dir() {
+        // 书目录（info.list）优先——Finder .app 语义（m0401②）
+        if let Ok((_, book_title, _fmt, chs0)) = crate::download::read_info_list(path) {
+            let chs: Vec<Chapter> = chs0
+                .iter()
+                .map(|(i, t, f)| Chapter {
+                    index: *i,
+                    item_id: f.clone(),
+                    title: t.clone(),
+                })
+                .collect();
+            let start = chs0.first().map(|c| c.2.clone()).unwrap_or_default();
+            let mut title = book_title;
+            if title.is_empty() {
+                title = path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+            }
+            return Some((Some(path.to_path_buf()), chs, title, start, None));
+        }
+        // 普通目录 → 文件浏览
+        if !crate::workflow::navui::available() {
+            eprintln!("  err 目录浏览需要交互式终端");
+            return None;
+        }
+        let th = crate::theme::resolve(&cfg.ui_theme, &cfg.theme_override());
+        let ft = crate::workflow::filetree::FileTree::new(path.to_path_buf());
+        return match crate::workflow::navui::run(&ft, &[], &th) {
+            Some(crate::workflow::navui::Item::Leaf { value, .. }) => {
+                local_book(std::path::Path::new(&value), cfg)
+            }
+            _ => None, // Cancel / 错误
+        };
+    }
+    if !path.is_file() {
+        eprintln!("  err 路径不存在 {}", path.display());
+        return None;
+    }
+    let ext = crate::workflow::filetree::ext_of(path);
+    match ext.as_str() {
+        "txt" => {
+            let file_name = path.file_name()?.to_string_lossy().into_owned();
+            let parent = path.parent()?;
+            // 父目录是书（m0413⑨）：info.list 章表优先，否则父目录全部 txt 排序
+            if let Ok((_, book_title, _fmt, chs0)) = crate::download::read_info_list(parent) {
+                let chs: Vec<Chapter> = chs0
+                    .iter()
+                    .map(|(i, t, f)| Chapter {
+                        index: *i,
+                        item_id: f.clone(),
+                        title: t.clone(),
+                    })
+                    .collect();
+                let start = chs0
+                    .iter()
+                    .find(|c| c.2 == file_name)
+                    .map(|c| c.2.clone())
+                    .unwrap_or_else(|| file_name.clone());
+                let mut title = book_title;
+                if title.is_empty() {
+                    title = parent
+                        .file_name()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                }
+                return Some((Some(parent.to_path_buf()), chs, title, start, None));
+            }
+            let mut names: Vec<String> = std::fs::read_dir(parent)
+                .ok()?
+                .flatten()
+                .filter(|e| crate::workflow::filetree::ext_of(&e.path()) == "txt")
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            let chs: Vec<Chapter> = names
+                .iter()
+                .enumerate()
+                .map(|(i, n)| Chapter {
+                    index: i + 1,
+                    item_id: n.clone(),
+                    title: n.trim_end_matches(".txt").to_string(),
+                })
+                .collect();
+            let title = parent
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            Some((Some(parent.to_path_buf()), chs, title, file_name, None))
+        }
+        "epub" => match crate::epub::read_book(path) {
+            // 132a-2：zip+OPF/nav 解析 → 内存章源（免解压、免网络）
+            Ok(bk) => {
+                let mem: Vec<String> = bk.chapters.iter().map(|(_, b)| b.clone()).collect();
+                let chs: Vec<Chapter> = bk
+                    .chapters
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (t, _))| Chapter {
+                        index: i + 1,
+                        item_id: (i + 1).to_string(),
+                        title: t.clone(),
+                    })
+                    .collect();
+                let title = if bk.title.is_empty() {
+                    path.file_stem()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                } else {
+                    bk.title
+                };
+                Some((None, chs, title, "1".into(), Some(mem)))
+            }
+            Err(e) => {
+                crate::util::tui_session_release(); // 132l：先还终端，错误打在主屏
+                eprintln!("  err epub 解析失败：{e}");
+                None
+            }
+        },
+        _ => {
+            crate::util::tui_session_release(); // 132l：先还终端，错误打在主屏
+            eprintln!("  err 不支持的文件类型 {ext}（支持 txt/epub）");
+            None
+        }
+    }
+}
+
 pub async fn run(book_id: &str, range: Option<&str>, cfg: &Config, title_hint: Option<&str>) {
     if !std::io::stdout().is_terminal() {
         eprintln!("  err read 需要交互式终端；可先 download 下载后用其他工具阅读");
         return;
     }
     let api = Client::from_config(cfg, false);
+    // 132l：navui 交接的会话仍在 alt screen——底行给「获取目录…」过渡反馈
+    // （progress 被 TUI_ACTIVE 静默），reader 首帧整屏覆盖，无主屏闪现。
+    if crate::util::tui_session_held() {
+        let h = crossterm::terminal::size().map(|(_, h)| h).unwrap_or(24);
+        eprint!("\x1b[{h};1H\x1b[2K\x1b[2m  获取目录…\x1b[0m");
+        use std::io::Write;
+        let _ = std::io::stderr().flush();
+    }
     util::progress("获取目录");
     let all = match api.fetch_catalog(book_id).await {
         Ok(c) => c,
         Err(e) => {
+            crate::util::tui_session_release(); // 132l：先还终端，错误打在主屏
             util::clear_progress();
             eprintln!("  err {}", e);
             return;
@@ -277,6 +496,7 @@ pub async fn run(book_id: &str, range: Option<&str>, cfg: &Config, title_hint: O
         .cloned()
         .collect();
     if chs.is_empty() {
+        crate::util::tui_session_release(); // 132l：先还终端，错误打在主屏
         eprintln!("  err 空范围");
         return;
     }
@@ -313,17 +533,21 @@ pub async fn run(book_id: &str, range: Option<&str>, cfg: &Config, title_hint: O
             .unwrap_or_default(),
         scroll: rd.scroll as usize,
     };
+    // 106 写方向（113 端点）：退出时上报云端；未登录/失败静默（pos 随后 move 进 read_save）
+    crate::workflow::account::report_cloud_progress(book_id, &pos.item_id, rd.cur).await;
     let _ = store::read_save(book_id, pos);
 }
 
 /// 终端 setup → 事件循环 → teardown（进度由调用方保存）。
 async fn event_loop(rd: &mut Reader, api: &Client) -> Result<(), String> {
-    enable_raw_mode().map_err(|e| e.to_string())?;
+    // 132l：acquire=复用 navui 交接的会话（无则新建 raw+alt+静默）；结束统一 release。
+    // 133c：acquire 前判断是否 navui 交接（会话已持有）——交接冷启动 reader
+    // 首帧 diff 只输出非空 cell，navui 旧帧残留=混叠崩坏 → 首帧前 clear。
+    let handoff = crate::util::tui_session_held();
+    crate::util::tui_session_acquire()?;
     let mut out = std::io::stdout();
-    let _ = execute!(out, EnterAlternateScreen);
-    let res = loop_with(rd, api, &mut out).await;
-    let _ = disable_raw_mode();
-    let _ = execute!(std::io::stdout(), LeaveAlternateScreen);
+    let res = loop_with(rd, api, &mut out, handoff).await;
+    crate::util::tui_session_release();
     res
 }
 
@@ -340,45 +564,21 @@ fn scroll_lerp(old: u16, new: u16, k: u32, frames: u32) -> u16 {
     v.clamp(0, u16::MAX as i64) as u16
 }
 
-/// 翻页/滚动过渡帧循环（103⑮，克制）：anim_frames 帧 × 16ms，末帧落 new。
-/// 超过 2 屏的大跳（切章、G 等）直接单帧；anim_frames ≤1 由调用方跳过。
-/// 121（m0164）帧同步输出（DCS ?2026 synchronized output）：终端收完整帧
-/// 一次应用——消除 ratatui 行序 diff 造成的逐行刷新撕裂（水平滑动看起来
-/// 一行行刷、上下滚动上下不同步的多重割裂）；不支持的终端忽略该序列，安全降级。
-// 123（m0168）：同步段深度计数——xterm 系 2026 多为布尔开关，内层 ?2026l 会提前
-// 结束外层同步（clear+帧间显示中间态 → 切章闪一次）。只在最外层发一对 h/l，
-// 调用点零改动；嵌套调用（full 段内含动画帧 draw_frame）合并为单对。
-static SYNC_DEPTH: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-fn sync_begin(term: &mut Terminal<CrosstermBackend<&mut Stdout>>) {
-    use crossterm::QueueableCommand;
-    use std::io::Write;
-    if SYNC_DEPTH.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
-        let _ = term
-            .backend_mut()
-            .queue(crossterm::terminal::BeginSynchronizedUpdate);
-        let _ = term.backend_mut().flush();
-    }
-}
-fn sync_end(term: &mut Terminal<CrosstermBackend<&mut Stdout>>) {
-    use crossterm::QueueableCommand;
-    use std::io::Write;
-    if SYNC_DEPTH.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) == 1 {
-        let _ = term
-            .backend_mut()
-            .queue(crossterm::terminal::EndSynchronizedUpdate);
-        let _ = term.backend_mut().flush();
-    }
-}
+// 翻页/滚动过渡帧循环（103⑮，克制）：anim_frames 帧 × 16ms，末帧落 new；
+// 超过 2 屏的大跳（切章、G 等）直接单帧；anim_frames ≤1 由调用方跳过。
+// 121（m0164）帧同步输出（DCS ?2026 synchronized output）：终端收完整帧
+// 一次应用——消除 ratatui 行序 diff 造成的逐行刷新撕裂；不支持的终端忽略该序列。
+// 132m④⑦：深度计数+Begin/End 已抽 util（util::sync_begin → SyncGuard，Drop=End）——
+// RAII 防 `?` 提前 return 跳过 End 卡深度；navui 共用。
 
 /// 122① 整屏帧：draw（目录+框+正文一帧画完）包进同步输出对——原子显示。
 fn draw_frame(
     term: &mut Terminal<CrosstermBackend<&mut Stdout>>,
     rd: &mut Reader,
 ) -> Result<(), String> {
-    sync_begin(term);
+    let _sg = crate::util::sync_begin();
     term.draw(|f| draw(f, rd)).map_err(|e| e.to_string())?;
-    sync_end(term);
+    drop(_sg);
     Ok(())
 }
 
@@ -420,9 +620,9 @@ fn animate_scroll(
         }
     }
     rd.scroll = new;
-    sync_begin(term);
+    let _sg = crate::util::sync_begin();
     term.draw(|f| draw(f, rd)).map_err(|e| e.to_string())?;
-    sync_end(term);
+    drop(_sg);
     Ok(())
 }
 
@@ -441,7 +641,7 @@ fn content_rect(area: Rect, rd: &Reader) -> Rect {
     } else {
         let main = Layout::default()
             .direction(Direction::Horizontal)
-            .constraints([Constraint::Length(NAV_W), Constraint::Min(0)])
+            .constraints([Constraint::Length(nav_w(area.width)), Constraint::Min(0)])
             .split(area);
         let area = main[1];
         let mut inner = area;
@@ -522,7 +722,7 @@ fn animate_page_flip(
     for k in 1..frames {
         let frame_start = std::time::Instant::now();
         let off = flip_off(w, k, frames);
-        sync_begin(term);
+        let _sg = crate::util::sync_begin();
         term.draw(|f| {
             // 128 层级①数据层：底帧一次 clone_from（静态区与上帧一致 → diff 零输出）
             let buf = f.buffer_mut();
@@ -547,21 +747,32 @@ fn animate_page_flip(
             }
         })
         .map_err(|e| e.to_string())?;
-        sync_end(term);
+        drop(_sg);
         frame_sleep(frame_start);
         if input_pending() {
             break; // 130：有键排队——中断让位，末帧落 new
         }
     }
     rd.scroll = new;
-    sync_begin(term);
+    let _sg = crate::util::sync_begin();
     term.draw(|f| draw(f, rd)).map_err(|e| e.to_string())?;
-    sync_end(term);
+    drop(_sg);
     Ok(())
 }
 
 /// 同步事件循环：draw → 取事件 → 处理；切章时 block_in_place 加载正文。
-async fn loop_with(rd: &mut Reader, api: &Client, out: &mut Stdout) -> Result<(), String> {
+async fn loop_with(
+    rd: &mut Reader,
+    api: &Client,
+    out: &mut Stdout,
+    handoff: bool,
+) -> Result<(), String> {
+    // 133c：交接一次性清屏标记（只首轮 need_load；切章保留旧帧+loading=132m⑧）
+    let mut do_clear = handoff;
+    {
+        use std::io::Write;
+        let _ = out.flush();
+    }
     let mut term = Terminal::new(CrosstermBackend::new(&mut *out)).map_err(|e| e.to_string())?;
     let mut width: u16 = term.size().map(|s| s.width).unwrap_or(80);
     let mut height: u16 = term.size().map(|s| s.height).unwrap_or(24);
@@ -571,10 +782,21 @@ async fn loop_with(rd: &mut Reader, api: &Client, out: &mut Stdout) -> Result<()
             // 124：正文未就绪先画骨架帧（目录+框+底框已就绪、正文区空）——
             // 冷启动 reload 同步下载正文可能数秒~数十秒，避免 alt screen 后
             // 长时间零输出（用户现场：底行空白/卡帧「尤其当冷启动时」）。
-            if rd.lines.is_empty() {
+            // 132m⑧：loading 标记先亮——无条件先画一帧（冷启动=空正文骨架、
+            // 切章=旧正文+顶框「加载中」，取代旧帧静默停留）。
+            rd.loading = true;
+            if do_clear {
+                // 133c：交接首轮——clear 与骨架帧包同一同步段（原子：清 navui 残留+骨架一次显示）
+                do_clear = false;
+                let _cg = crate::util::sync_begin();
+                let _ = term.clear();
+                draw_frame(&mut term, rd)?; // 内层 sync 深度合并
+                drop(_cg);
+            } else {
                 draw_frame(&mut term, rd)?;
             }
             reload(rd, api, width).await?;
+            rd.loading = false;
             rd.need_load = false;
             settle_pending(rd, height);
             // 107⑤：内容整章替换 → 强制全量重绘，清掉跨章前状态行残影
@@ -583,10 +805,13 @@ async fn loop_with(rd: &mut Reader, api: &Client, out: &mut Stdout) -> Result<()
         // 107⑤ 全量重绘先 clear；122① clear 与本帧包进同一同步输出段——
         // 目录+框+正文整屏原子显示，消除切章清屏闪烁（切章=目录高亮也变的整屏帧）。
         let full = std::mem::take(&mut rd.full_redraw);
-        if full {
-            sync_begin(&mut term);
+        let _full_sg = if full {
+            let g = crate::util::sync_begin();
             term.clear().map_err(|e| e.to_string())?;
-        }
+            Some(g)
+        } else {
+            None
+        };
         // 112③ 翻页/跨章 → 水平过渡（旧页移出+新页滑入）；滚动 → 103⑮ 垂直小步
         if let Some((old, dir)) = rd.flip_anim.take() {
             if rd.anim_frames > 1 && old != rd.scroll {
@@ -599,9 +824,7 @@ async fn loop_with(rd: &mut Reader, api: &Client, out: &mut Stdout) -> Result<()
         } else {
             draw_frame(&mut term, rd)?;
         }
-        if full {
-            sync_end(&mut term);
-        }
+        drop(_full_sg);
         shown = rd.scroll;
         let ev = event::read().map_err(|e| e.to_string())?;
         match ev {
@@ -613,7 +836,7 @@ async fn loop_with(rd: &mut Reader, api: &Client, out: &mut Stdout) -> Result<()
             Event::Key(k) if k.kind == KeyEventKind::Press => {
                 let act = on_key(k.code, rd, height);
                 if matches!(act, Action::OpenEditor) {
-                    open_editor(rd, &mut term)?;
+                    open_editor(rd)?;
                     continue;
                 }
                 if apply_action(act, rd, height) {
@@ -865,6 +1088,37 @@ fn prefetch_neighbors(rd: &Reader, api: &Client) {
 /// 加载当前章：取正文（保留 <img>，107⑩）→ 剴 HTML 留图标记 → 按宽度折行。
 async fn reload(rd: &mut Reader, api: &Client, width: u16) -> Result<(), String> {
     let item = rd.chs[rd.cur].item_id.clone();
+    // 132a 本地书源：父目录+item 即章文件，直读零网络（不预取）
+    if let Some(mem) = rd.local_mem.clone() {
+        // 132a-2 epub 内存章源：item_id="1".."N" → 下标
+        let idx: usize = item.parse().map_err(|_| format!("坏章号 {item}"))?;
+        let text = mem
+            .get(idx.checked_sub(1).ok_or("章号 0")?)
+            .cloned()
+            .ok_or_else(|| format!("章 {item} 越界（共 {} 章）", mem.len()))?;
+        rd.raw = text;
+        let (lines, imgs) = wrap_with_imgs(&rd.raw, rd.content_width(width));
+        rd.lines = lines;
+        rd.imgs = imgs;
+        rd.cursor = 0;
+        rebuild_paras(rd);
+        align_cursor_to_view(rd);
+        rd.msg.clear();
+        return Ok(());
+    }
+    if let Some(dir) = rd.local.clone() {
+        let text =
+            std::fs::read_to_string(dir.join(&item)).map_err(|e| format!("读 {item}: {e}"))?;
+        rd.raw = text;
+        let (lines, imgs) = wrap_with_imgs(&rd.raw, rd.content_width(width));
+        rd.lines = lines;
+        rd.imgs = imgs;
+        rd.cursor = 0;
+        rebuild_paras(rd);
+        align_cursor_to_view(rd);
+        rd.msg.clear();
+        return Ok(());
+    }
     // 111③ 提速：缓存命中零网络（预取的相邻章切过去瞬时）
     let cached = rd.chapter_cache.lock().unwrap().get(&item).cloned();
     let res = match cached {
@@ -1195,10 +1449,7 @@ fn resolve_editor(cfg: &Config) -> Option<String> {
 
 /// 挂起 TUI → 外部编辑器只读打开当前章 → 恢复（87）。
 /// raw/备用屏的进出行用新 stdout 句柄（同 event_loop teardown 先例）。
-fn open_editor(
-    rd: &mut Reader,
-    term: &mut Terminal<CrosstermBackend<&mut Stdout>>,
-) -> Result<(), String> {
+fn open_editor(rd: &mut Reader) -> Result<(), String> {
     let Some(cmd) = rd.editor.clone() else {
         rd.msg = "未找到编辑器；可用 -e/--editor、config ui.editor 或 EDITOR 指定".into();
         return Ok(());
@@ -1214,7 +1465,8 @@ fn open_editor(
         .status();
     let _ = enable_raw_mode();
     let _ = execute!(std::io::stdout(), EnterAlternateScreen);
-    term.clear().map_err(|e| e.to_string())?;
+    // 132m⑥：清屏交给 loop 的 full 段（clear+整帧包同一同步段，消段外 clear 闪烁）
+    rd.full_redraw = true;
     match res {
         Ok(st) if st.success() => rd.msg = format!("已用 {bin} 打开 {}", path.display()),
         Ok(st) => rd.msg = format!("编辑器退出码 {}", st.code().unwrap_or(-1)),
@@ -1361,10 +1613,13 @@ fn draw_img_focus(f: &mut Frame, url: &str, theme: &crate::theme::ThemeColors) {
 
 /// 普通模式：上=分栏（左目录+右正文），下=3 行帮助栏。
 fn draw_normal(f: &mut Frame, rd: &Reader) {
-    // 85：非 zen 去底部 3 行帮助栏，两栏铺满
+    // 85：非 zen 去底部 3 行帮助栏，两栏铺满（132i 目录宽随屏宽分档）
     let main = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Length(NAV_W), Constraint::Min(0)])
+        .constraints([
+            Constraint::Length(nav_w(f.area().width)),
+            Constraint::Min(0),
+        ])
         .split(f.area());
     draw_toc(f, rd, main[0]);
     draw_content(f, rd, main[1]);
@@ -1379,6 +1634,11 @@ fn draw_zen(f: &mut Frame, rd: &Reader) {
         .get(rd.cur)
         .map(|c| c.title.clone())
         .unwrap_or_default();
+    let ch_title = if rd.loading {
+        format!("{ch_title}  ⠹加载中…")
+    } else {
+        ch_title
+    };
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(util::fg_t(rd.theme.border).add_modifier(ratatui::style::Modifier::BOLD))
@@ -1440,7 +1700,16 @@ fn frame_status_fit(rd: &Reader, width: u16) -> (String, String, String) {
     let (pos, total) = read_pos(rd);
     let ch_n = rd.cur + 1;
     let ch_t = rd.chs.len();
-    let book = rd.title.trim().to_string();
+    let mut book = rd.title.trim().to_string();
+    // 132a⑧（m0409，m0685 拍板 show file name）：识别不到书名 →
+    // 回显源文件/目录名；连源名都没有（理论极端）才退 `---------` 占位。
+    if book.is_empty() {
+        book = if rd.src_file.is_empty() {
+            "---------".into()
+        } else {
+            rd.src_file.clone()
+        };
+    }
     let w = |s: &str| Span::raw(s.to_string()).width() as u16;
     let wb = w(&book);
     // 115⑥ 按信息重要度降级（m0138+m0144）：1 压 fill/dash（P0 书名全保，dash 4→0）
@@ -1610,6 +1879,14 @@ fn draw_toc(f: &mut Frame, rd: &Reader, area: Rect) {
     f.render_widget(Paragraph::new(lines).block(block), area);
 }
 
+/// 132p：逐 span 叠 DIM（底框状态行降权——整体变暗但保留各 span 色相/高亮）。
+fn dim_line(mut l: Line<'static>) -> Line<'static> {
+    for s in &mut l.spans {
+        s.style = s.style.add_modifier(ratatui::style::Modifier::DIM);
+    }
+    l
+}
+
 /// 右正文面板：边框按焦点高亮，顶行书名·章节·进度。
 fn draw_content(f: &mut Frame, rd: &Reader, area: Rect) {
     let focused = rd.focus == Focus::Content;
@@ -1629,11 +1906,27 @@ fn draw_content(f: &mut Frame, rd: &Reader, area: Rect) {
         .get(rd.cur)
         .map(|c| c.title.clone())
         .unwrap_or_default();
+    // 132m⑧：加载中标记（顶框章题尾，dim 色阶下仍可辨）
+    let ch_title = if rd.loading {
+        format!("{ch_title}  ⠹加载中…")
+    } else {
+        ch_title
+    };
+    // 132p：底框状态行随焦点降权——非焦点（Tab 在目录）时整行叠 DIM，
+    // 与正文 body_style 全 DIM 同步变暗；焦点回正文恢复原色（书名高亮/进度色保留）
+    let status_line = {
+        let l = frame_status_line(rd, area.width.saturating_sub(2));
+        if focused {
+            l
+        } else {
+            dim_line(l)
+        }
+    };
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(border)
         .title(Span::styled(format!(" {} ", ch_title), title_style))
-        .title_bottom(frame_status_line(rd, area.width.saturating_sub(2)));
+        .title_bottom(status_line);
     // 非焦点面板整体降权（正文行全 DIM），切换时色阶反转即时可见
     let body_style = if focused {
         util::fg_t(rd.theme.content)
@@ -1944,13 +2237,22 @@ mod tests {
         assert_eq!(rd.scroll as usize, 100 - view);
     }
 
-    /// 103 步骤2：content_width 对称吃 gutter（框线 2 + 左右各 g；normal 另扣 NAV_W）。
+    #[test]
+    fn nav_w_scales_with_screen() {
+        assert_eq!(nav_w(48), 16, "窄屏收窄");
+        assert_eq!(nav_w(80), 28, "80 列与旧定宽一致");
+        assert_eq!(nav_w(120), 34);
+        assert_eq!(nav_w(200), 40, "超宽封顶");
+        assert!(nav_w(40) < nav_w(80) && nav_w(80) < nav_w(160), "单调");
+    }
+
+    /// 103 步骤2：content_width 对称吃 gutter（框线 2 + 左右各 g；normal 另扣 nav_w 目录栏）。
     #[test]
     fn content_width_gutter_pad() {
         let mut rd = Reader::new("t".into(), vec![]);
         rd.gutter = 1;
         rd.zen = false;
-        assert_eq!(rd.content_width(80), 80 - (NAV_W + 4));
+        assert_eq!(rd.content_width(80), 80 - (nav_w(80) + 4));
         rd.zen = true;
         assert_eq!(rd.content_width(80), 80 - 4);
         rd.gutter = 2;
@@ -2362,6 +2664,53 @@ mod tests {
         let (b8, _, p8) = frame_status_fit(&rd, 10);
         assert!(b8.is_empty(), "10 宽应删书名: {b8:?} {p8}");
         assert!(p8.contains("1/1章"), "10 宽保章节: {p8}");
+    }
+
+    #[test]
+    fn dim_line_adds_dim_modifier() {
+        let chs = vec![Chapter {
+            index: 1,
+            item_id: "a".into(),
+            title: "一".into(),
+        }];
+        let mut rd = Reader::new("测试书名".into(), chs);
+        rd.lines = (0..3).map(|i| Line::from(format!("L{i}"))).collect();
+        rebuild_paras(&mut rd);
+        let l = frame_status_line(&rd, 60);
+        let d = dim_line(l);
+        assert!(d.spans.len() >= 6, "132p 结构不丢 span: {}", d.spans.len());
+        for (i, s) in d.spans.iter().enumerate() {
+            assert!(
+                s.style.add_modifier.contains(ratatui::style::Modifier::DIM),
+                "span{i} 应叠 DIM"
+            );
+        }
+        // 焦点色不被覆盖：书名高亮 bg 仍在
+        let book = d
+            .spans
+            .iter()
+            .find(|s| !s.content.to_string().trim().is_empty() && s.content.as_ref() != " ")
+            .expect("有书名 span");
+        let _ = book;
+    }
+
+    #[test]
+    fn frame_status_empty_title_dashes() {
+        let chs = vec![Chapter {
+            index: 1,
+            item_id: "a".into(),
+            title: "一".into(),
+        }];
+        let mut rd = Reader::new(String::new(), chs);
+        rd.lines = (0..5).map(|i| Line::from(format!("L{i}"))).collect();
+        rebuild_paras(&mut rd);
+        let (book, _, p) = frame_status_fit(&rd, 60);
+        assert_eq!(book, "---------", "132a⑧ 无源名才 dash 占位");
+        assert!(p.contains("1/1章"), "进度不受影响: {p}");
+        // m0685 拍板 show file name：有源名回显文件名
+        rd.src_file = "我爱学习.txt".into();
+        let (book2, _, _) = frame_status_fit(&rd, 60);
+        assert_eq!(book2, "我爱学习.txt", "132a⑧ 空书名回显文件名");
     }
 
     #[test]

@@ -304,6 +304,61 @@ static SPIN_HANDLE: std::sync::Mutex<Option<std::thread::JoinHandle<()>>> =
     std::sync::Mutex::new(None);
 // 当前运行中的 indicatif 进度条（with_progress_async 注册），note() 优先经它输出
 static ACTIVE_PB: std::sync::Mutex<Option<ProgressBar>> = std::sync::Mutex::new(None);
+// 132m R1：TUI（alt screen）活动期——progress/clear_progress/note 一律 no-op。
+// ratatui diff 不知外部 stderr 改写，`\r  ` 会覆盖行首、`\x1b[2K` 会擦整行
+// （边框/底框行），且永不回写修复；触发源=切章 reload/预取/预取线程的 API 调用。
+static TUI_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// TUI 会话守卫：进入 raw/alt screen 前持有（先停旧 spinner），Drop 恢复 stderr 输出。
+/// 置位点 = util::tui_session_acquire（read::event_loop / navui::run 共用会话，132l 合并原 TuiGuard）。
+// 132l：TUI 会话交接——navui 选中 → reader 之间不退出 alt screen（消 R4 主屏闪现）。
+// keep=true 表示持有方是 Cmd::View（终到 reader）：navui 返回选中时保留会话；
+// 其他流（fq search 等）keep=false → navui 返回即 release，行为与旧一致。
+static TUI_SESSION: AtomicBool = AtomicBool::new(false);
+static TUI_KEEP: AtomicBool = AtomicBool::new(false);
+
+pub fn tui_session_keep(v: bool) {
+    TUI_KEEP.store(v, Ordering::SeqCst);
+}
+pub fn tui_session_keep_wanted() -> bool {
+    TUI_KEEP.load(Ordering::SeqCst)
+}
+pub fn tui_session_held() -> bool {
+    TUI_SESSION.load(Ordering::SeqCst)
+}
+
+/// 进入（或复用）alt screen 会话：raw+alt+stderr 静默。已在会话内则 no-op。
+pub fn tui_session_acquire() -> Result<(), String> {
+    if TUI_SESSION.swap(true, Ordering::SeqCst) {
+        return Ok(()); // 已持有（navui 交接）——不重复 Enter，raw 保持
+    }
+    stop_spinner();
+    TUI_ACTIVE.store(true, Ordering::SeqCst);
+    if let Err(e) = crossterm::terminal::enable_raw_mode() {
+        TUI_SESSION.store(false, Ordering::SeqCst);
+        TUI_ACTIVE.store(false, Ordering::SeqCst);
+        return Err(e.to_string());
+    }
+    if let Err(e) =
+        crossterm::execute!(std::io::stdout(), crossterm::terminal::EnterAlternateScreen)
+    {
+        let _ = crossterm::terminal::disable_raw_mode();
+        TUI_SESSION.store(false, Ordering::SeqCst);
+        TUI_ACTIVE.store(false, Ordering::SeqCst);
+        return Err(e.to_string());
+    }
+    Ok(())
+}
+
+/// 结束会话（未持有则 no-op）：disable raw + Leave alt + 解除 stderr 静默。
+pub fn tui_session_release() {
+    if TUI_SESSION.swap(false, Ordering::SeqCst) {
+        let _ = crossterm::terminal::disable_raw_mode();
+        let _ = crossterm::execute!(std::io::stdout(), crossterm::terminal::LeaveAlternateScreen);
+        TUI_ACTIVE.store(false, Ordering::SeqCst);
+        stop_spinner();
+    }
+}
 
 fn stop_spinner() {
     SPIN_STOP.store(true, Ordering::SeqCst);
@@ -316,6 +371,9 @@ fn stop_spinner() {
 /// 日志接在进度行尾并推走光标，导致进度帧/擦行错位、屏幕残留两行。本函数按
 /// 「暂停进度 → 擦行 → 输出 → 进度在下一行继续」的协议输出；无进度运行时等价 eprintln。
 pub fn note(line: &str) {
+    if TUI_ACTIVE.load(Ordering::SeqCst) {
+        return; // 132m①：alt screen 内 eprintln 会推走上边框 → 滚屏闪一下
+    }
     // indicatif 运行中：pb.println 自带清行/重画，非 TTY（hidden pb）则退回 eprintln
     if let Some(pb) = ACTIVE_PB.lock().unwrap().clone() {
         if !pb.is_hidden() {
@@ -345,8 +403,8 @@ pub fn note(line: &str) {
 /// [`clear_progress`] 停动画并擦行，保证 stdout 只剩结果数据。
 pub fn progress(msg: &str) {
     use std::io::IsTerminal;
-    if !std::io::stderr().is_terminal() {
-        return;
+    if TUI_ACTIVE.load(Ordering::SeqCst) || !std::io::stderr().is_terminal() {
+        return; // 132m①：TUI 内不起 spinner（120ms 帧会写进托管行）
     }
     stop_spinner();
     SPIN_STOP.store(false, Ordering::SeqCst);
@@ -378,6 +436,9 @@ pub fn progress(msg: &str) {
 pub fn clear_progress() {
     stop_spinner();
     SPIN_ACTIVE.store(false, Ordering::SeqCst);
+    if TUI_ACTIVE.load(Ordering::SeqCst) {
+        return; // 132m①：TUI 内绝不 `\x1b[2K`（擦掉的是边框/底框行）
+    }
     use std::io::IsTerminal;
     if std::io::stderr().is_terminal() {
         eprint!("\x1b[2K\r");
@@ -561,6 +622,64 @@ pub fn jq_display(v: &serde_json::Value) -> String {
     }
 }
 
+/// 132a（m0401 ①②）：本地路径输入识别——`~/`、相对、绝对且已存在 → Some。
+/// `@shelf…` 与普通关键词（数字 id、书名）永不误判。
+pub fn local_path(t: &str) -> Option<std::path::PathBuf> {
+    let s = t.trim();
+    if s.is_empty() || s.starts_with('@') {
+        return None;
+    }
+    let p: std::path::PathBuf = if s == "~" {
+        crate::types::get_home()
+    } else if let Some(rest) = s.strip_prefix("~/") {
+        crate::types::get_home().join(rest)
+    } else {
+        std::path::PathBuf::from(s)
+    };
+    p.exists().then_some(p)
+}
+
+/// 133b：加载 spinner 帧（10 帧 braille，与 reader ⠹ 同族）——每调用推进一帧，
+/// navui 加载态按 150ms tick 重绘即成动画；文本调用方（search/filetree preview）取当前帧。
+const SPIN_FRAMES: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+static SPIN_TICK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub fn spinner_tick() -> char {
+    let i = SPIN_TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % SPIN_FRAMES.len();
+    SPIN_FRAMES[i]
+}
+
+// 132m④⑦：同步输出（?2026）深度计数抽 util——read/navui 共用；RAII guard
+// 防 `?` 提前 return 跳过 End 卡深度（R5）。depth 0→1 发 Begin、1→0 发 End。
+static SYNC_DEPTH: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub struct SyncGuard;
+impl Drop for SyncGuard {
+    fn drop(&mut self) {
+        use std::io::Write;
+        if SYNC_DEPTH.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+            let _ = crossterm::execute!(
+                std::io::stdout(),
+                crossterm::terminal::EndSynchronizedUpdate
+            );
+            let _ = std::io::stdout().flush();
+        }
+    }
+}
+
+/// 进入同步段；用 `let _sg = sync_begin();` 绑定，drop（或显式 drop）时闭段。
+pub fn sync_begin() -> SyncGuard {
+    use std::io::Write;
+    if SYNC_DEPTH.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+        let _ = crossterm::execute!(
+            std::io::stdout(),
+            crossterm::terminal::BeginSynchronizedUpdate
+        );
+        let _ = std::io::stdout().flush();
+    }
+    SyncGuard
+}
+
 #[cfg(test)]
 mod tests {
     /// 112① 复合样式规格：颜色+reverse 高亮块 / 纯色 / bold+未知忽略 / normal 覆盖 / 空串。
@@ -665,6 +784,17 @@ mod tests {
         assert_eq!(st.fg, Some(C::Black));
         // 断言里不出现 REVERSED：透明问题根因
         assert!(st.add_modifier.is_empty());
+    }
+
+    #[test]
+    fn spinner_tick_rotates_ten_frames() {
+        use super::{spinner_tick, SPIN_FRAMES};
+        let seen: Vec<char> = (0..10).map(|_| spinner_tick()).collect();
+        for c in &seen {
+            assert!(SPIN_FRAMES.contains(c), "未知帧 {c:?}");
+        }
+        // 连续两次调用不同（相邻帧不重复）
+        assert_ne!(seen[0], seen[1]);
     }
 
     #[test]
