@@ -1,6 +1,6 @@
 ---
 name: fanqie-audiobook
-description: 番茄小说有声书下载。通过 fq 命令行工具（Windows 构建产物）按版本号检查更新、按书名或书籍 ID 查询书籍、下载 AI 朗读（可选音色）或真人朗读音频，并用 ffmpeg 统一转 mp3、可选倍速与拼接成一个文件。
+description: 番茄小说有声书下载。通过 fq 命令行工具（Windows 构建产物）按版本号检查更新、按书名或书籍 ID 查询书籍、下载 AI 朗读（可选音色）或真人朗读音频，并用 ffmpeg 统一转 mp3、可选倍速与拼接成一个文件。默认同时下载同名 .lrc 歌词（固定下载，不询问用户）。
 ---
 
 # 番茄小说有声书下载
@@ -73,25 +73,39 @@ echo "<最新 tag_name>" > "$SKILL/bin/fq.version"
 
 ## 三、有声书下载
 
+> **歌词固定下载，不询问用户**：所有下载命令都必须带 `--lrc external`（显式钉住，不依赖默认值），歌词与音频同名同目录。不要问「要不要歌词」，也不要在交付时丢掉 .lrc。
+
 - AI 朗读（音色选择，音色编号用 `info audio` 查）：
 
 ```bash
-"$SKILL/bin/fq.exe" fetch audio <book_id> -T ai --tone <音色编号> -r <范围> -o <输出目录>
+"$SKILL/bin/fq.exe" fetch audio <book_id> -T ai --tone <音色编号> -r <范围> --lrc external -o <输出目录>
 ```
 
 - 真人朗读：
 
 ```bash
-"$SKILL/bin/fq.exe" fetch audio <book_id> -T real -r <范围> -o <输出目录>
+"$SKILL/bin/fq.exe" fetch audio <book_id> -T real -r <范围> --lrc external -o <输出目录>
 ```
 
 - 范围格式：单章 `N` 或 `N-N`；多章 `1-50`、`-5`、`10-`。
 - 每个音色用独立输出目录，避免同名文件互相覆盖。
 - 常见 AI 音色：`1`甜美少女 / `2`清亮青叔 / `4`成熟大叔 / `5`开朗青年 / `6`温柔淑女 / `74`成熟大叔升级版（以 `info audio` 实时为准）。
 
+### 询问清单（只问这些）
+
+| 项目 | 是否询问 |
+| --- | --- |
+| 音源（真人 / AI 音色编号） | 询问 |
+| 章节范围 | 询问 |
+| 倍速（原始 / 1.2x / 1.4x / 1.6x） | 询问 |
+| 是否拼接成一个文件 | 询问 |
+| 音频格式（固定 mp3） | 不询问 |
+| 歌词（固定下载 .lrc） | 不询问 |
+
+
 ## 四、转换、拼接、倍速（ffmpeg）
 
-格式统一 mp3（固定，不询问用户）；倍速与是否拼接询问用户。
+格式统一 mp3（固定，不询问用户）；歌词固定下载（不询问用户）；倍速与是否拼接询问用户。
 
 1. 转 mp3（源为 Opus 的 .ogg/.m4a）：
 
@@ -116,9 +130,49 @@ ffmpeg -y -hide_banner -loglevel error -i "concat:a.mp3|b.mp3|c.mp3" -c copy <me
 
 4. 组合流程：逐文件「倍速 + 转 mp3」→ 需要拼接时再 concat 合并。
 
+## 歌词（LRC）
+
+- **默认下载，不询问用户**：`fq fetch audio` 的 `--lrc` 默认值就是 `external`，但本技能要求**每次都显式写 `--lrc external`**，在音频旁生成同名 .lrc。歌词属于交付物，不是中间文件。
+- 歌词三档质量（源码 `src/audio.rs::handle_lrc`）：
+  1. `/api/v1/chapters/{item_id}/timeline` 的 `speech_text` → **逐句精确时间轴**（仅「听书/真人讲书」章节有）；
+  2. 无 timeline → 用章节正文按 3.5 字/秒**估算**时间轴（AI 朗读走这条，时间轴不准）；
+  3. 正文也取不到 → 只有标题占位行（看起来像「没歌词」）。
+- 只补歌词、不重下音频：
+
+```bash
+"$SKILL/bin/fq.exe" fetch audio <book_id> -T real -r 1-180 --lrc external -o <已有音频目录>
+# 命中「音频已存在但缺 LRC」分支，只写 .lrc
+```
+
+- **倍速后必须缩放时间轴**：lrc 是原速时间轴，与 atempo 处理后的音频不同步。把 `[mm:ss.xx]` 的秒数 ÷ 倍速（下面脚本可直接跑，`SPEED` 改成实际倍速）：
+
+```python
+import re
+from pathlib import Path
+
+DEST = Path(r"<最终输出目录>")
+SPEED = 1.4
+pat = re.compile(r"^\[(\d{2}):(\d{2}(?:\.\d+)?)\](.*)$")
+
+for f in sorted(DEST.glob("*.lrc")):
+    out = []
+    for line in f.read_text(encoding="utf-8").splitlines():
+        m = pat.match(line)
+        if not m:
+            out.append(line)
+            continue
+        t = (int(m.group(1)) * 60 + float(m.group(2))) / SPEED
+        out.append(f"[{int(t // 60):02d}:{t % 60:05.2f}]{m.group(3)}")
+    f.write_text("\n".join(out) + "\n", encoding="utf-8")
+```
+
+- 倍速交付后**校验时间轴**：确保每个 lrc 的最大时间戳不超过对应 mp3 的 `ffprobe` 时长（留 2 秒余量），否则说明没缩放或缩放错了。
+- 容器限制：m4a/ogg 不能写 ID3，`--lrc embed` / `both` 会自动退化为外置 .lrc；需要嵌歌词时先转成 mp3 再 `--lrc embed` 重跑。
+
 ## 注意事项
 
-- **流程收尾（强制）**：完整流程（下载 → 转码/倍速/拼接）结束后，删除 fq 下载的原始中间文件目录（.ogg/.m4a），只保留最终 mp3，不残留中间文件。
+- **流程收尾（强制）**：完整流程（下载 → 转码/倍速/拼接）结束后，删除 fq 下载的原始中间文件目录（.ogg/.m4a），只保留最终 mp3，不残留中间文件。**但 .lrc 不是中间文件**：删除前必须先把 .lrc 移动到最终输出目录（并按倍速缩放时间轴），否则用户会「没有歌词」。删目录前先确认 `.lrc` 已全部到位（数量应与 mp3 一致）。
+
 - **交付前检查大小异常（强制）**：交付前对比同批音频文件大小，找出体积明显异常的（远小于/远大于相邻文件）；对异常文件用 ffprobe 验证有效性（时长/格式）。若标题属「作者闲聊」等画外音（天然很短）可忽略；否则重新下载并转码。最终仍异常的文件必须向用户报告。
 - `fq` 下载的原始音频是 Opus 编码（.ogg/.m4a），必须用 ffmpeg 转 mp3 才能通用播放。
 - 音色 `2/4/97` 可能返回相同内容（番茄服务端行为，非下载错误）。
