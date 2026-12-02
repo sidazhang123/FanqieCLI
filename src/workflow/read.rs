@@ -13,7 +13,7 @@
 use crate::api::{self, Client};
 use crate::store::{self, ReadPos};
 use crate::types::{Chapter, ChapterRange, Config};
-use crate::util::{self, DIM};
+use crate::util::{self, DIM, RED, RST};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use crossterm::execute;
 use crossterm::terminal::{
@@ -32,14 +32,10 @@ const HELP: &str =
 #[allow(dead_code)] // 批C③ 将使用
 const HELP_NAV: &str = "j/k 选择 · Enter 跳转 · Tab/Esc 回正文 · q 退出";
 /// 左目录面板宽度（132i m0502：随屏宽档位自适应，非定宽；80 列=28 与旧定宽一致）
+/// 134d/134e：目录栏宽度=util::nav_width（宽高比缩放）+ ui.nav_width 覆盖（panel 共享进程内读）。
 fn nav_w(width: u16) -> u16 {
-    match width {
-        ..=63 => 16,
-        64..=79 => 22,
-        80..=119 => 28,
-        120..=159 => 34,
-        _ => 40,
-    }
+    let h = crossterm::terminal::size().map(|(_, h)| h).unwrap_or(24);
+    crate::util::nav_width(width, h, super::panel::nav_override())
 }
 
 /// 段落种类（91）：文本段可高亮，图片段不高亮（space 查看）。
@@ -251,28 +247,56 @@ fn resolve_title(detail: Option<&str>, hint: Option<&str>, id: &str) -> String {
 
 /// 106 读方向：进度恢复。云端 item_id 定章（权威），同章沿用本地 scroll；
 /// 云端无匹配/为空 → 回退本地 item_id+scroll。返回是否采用云端。
+/// 134a：按 progress.source 恢复起始位置；返回=是否恢复成功（任一方命中）。
 fn apply_progress_restore(
     rd: &mut Reader,
     cloud: Option<&str>,
     local: Option<&store::ReadPos>,
+    source: &str,
 ) -> bool {
-    if let Some(item) = cloud {
-        if let Some(i) = rd.chs.iter().position(|c| c.item_id == item) {
-            rd.cur = i;
-            rd.scroll = match local {
-                Some(p) if p.item_id == item => p.scroll.min(u16::MAX as usize) as u16,
-                _ => 0,
-            };
-            return true;
+    // 134a（m265/m277）：source=progress.source——
+    // auto=谁更靠前（领先=章序大）用谁；local=本地优先（仅本地缺失才落云端）；
+    // cloud=云端优先（仅云端缺失才落本地）；同章用本地 scroll（更细）。
+    let ci0 = cloud.and_then(|it| rd.chs.iter().position(|c| c.item_id == it));
+    let li0 = local.and_then(|p| rd.chs.iter().position(|c| c.item_id == p.item_id));
+    let pick_local_first = matches!(source, "local");
+    let pick_cloud_first = matches!(source, "cloud");
+    let (ci, li) = match source {
+        // 强制模式：强制方定位成功时压制另一方（失败仍 fallback）
+        _ if pick_local_first && li0.is_some() => (None, li0),
+        _ if pick_cloud_first && ci0.is_some() => (ci0, None),
+        _ => (ci0, li0),
+    };
+    let _ = pick_local_first; // 语义见上 match
+    match (ci, li) {
+        (Some(c), Some(l)) if l >= c => {
+            // 本地领先或同章 → 本地（带 scroll）
+            rd.cur = l;
+            rd.scroll = local
+                .map(|p| p.scroll.min(u16::MAX as usize) as u16)
+                .unwrap_or(0);
+            true
         }
-    }
-    if let Some(p) = local {
-        if let Some(i) = rd.chs.iter().position(|c| c.item_id == p.item_id) {
-            rd.cur = i;
-            rd.scroll = p.scroll.min(u16::MAX as usize) as u16;
+        (Some(c), Some(_)) => {
+            // 云端领先 → 云端（无章内 scroll）
+            rd.cur = c;
+            rd.scroll = 0;
+            true
         }
+        (Some(c), None) => {
+            rd.cur = c;
+            rd.scroll = 0;
+            true
+        }
+        (None, Some(l)) => {
+            rd.cur = l;
+            rd.scroll = local
+                .map(|p| p.scroll.min(u16::MAX as usize) as u16)
+                .unwrap_or(0);
+            true
+        }
+        (None, None) => false,
     }
-    false
 }
 
 /// 132a（m0401①②+m0413⑨）：本地书源阅读。
@@ -282,7 +306,7 @@ fn apply_progress_restore(
 /// - epub → read_book 解析进内存章源（132a-2）；进度本地不入 store
 pub async fn run_local(path: &std::path::Path, range: Option<&str>, cfg: &Config) {
     if !std::io::stdout().is_terminal() {
-        eprintln!("  err read 需要交互式终端");
+        eprintln!("  {RED}err{RST} read 需要交互式终端");
         return;
     }
     let Some((dir, chs, title, start_item, mem)) = local_book(path, cfg) else {
@@ -295,7 +319,7 @@ pub async fn run_local(path: &std::path::Path, range: Option<&str>, cfg: &Config
         .collect();
     if chs.is_empty() {
         crate::util::tui_session_release(); // 132l：先还终端，错误打在主屏
-        eprintln!("  err 空范围");
+        eprintln!("  {RED}err{RST} 空范围");
         return;
     }
     let start = chs
@@ -322,7 +346,7 @@ pub async fn run_local(path: &std::path::Path, range: Option<&str>, cfg: &Config
     rd.need_load = true;
     let api = Client::from_config(cfg, false);
     if let Err(e) = event_loop(&mut rd, &api).await {
-        eprintln!("  err {e}");
+        eprintln!("  {RED}err{RST} {e}");
     }
 }
 
@@ -361,7 +385,7 @@ fn local_book(path: &std::path::Path, cfg: &Config) -> Option<LocalBook> {
         }
         // 普通目录 → 文件浏览
         if !crate::workflow::navui::available() {
-            eprintln!("  err 目录浏览需要交互式终端");
+            eprintln!("  {RED}err{RST} 目录浏览需要交互式终端");
             return None;
         }
         let th = crate::theme::resolve(&cfg.ui_theme, &cfg.theme_override());
@@ -374,7 +398,7 @@ fn local_book(path: &std::path::Path, cfg: &Config) -> Option<LocalBook> {
         };
     }
     if !path.is_file() {
-        eprintln!("  err 路径不存在 {}", path.display());
+        eprintln!("  {RED}err{RST} 路径不存在 {}", path.display());
         return None;
     }
     let ext = crate::workflow::filetree::ext_of(path);
@@ -453,13 +477,13 @@ fn local_book(path: &std::path::Path, cfg: &Config) -> Option<LocalBook> {
             }
             Err(e) => {
                 crate::util::tui_session_release(); // 132l：先还终端，错误打在主屏
-                eprintln!("  err epub 解析失败：{e}");
+                eprintln!("  {RED}err{RST} epub 解析失败：{e}");
                 None
             }
         },
         _ => {
             crate::util::tui_session_release(); // 132l：先还终端，错误打在主屏
-            eprintln!("  err 不支持的文件类型 {ext}（支持 txt/epub）");
+            eprintln!("  {RED}err{RST} 不支持的文件类型 {ext}（支持 txt/epub）");
             None
         }
     }
@@ -467,7 +491,7 @@ fn local_book(path: &std::path::Path, cfg: &Config) -> Option<LocalBook> {
 
 pub async fn run(book_id: &str, range: Option<&str>, cfg: &Config, title_hint: Option<&str>) {
     if !std::io::stdout().is_terminal() {
-        eprintln!("  err read 需要交互式终端；可先 download 下载后用其他工具阅读");
+        eprintln!("  {RED}err{RST} read 需要交互式终端；可先 download 下载后用其他工具阅读");
         return;
     }
     let api = Client::from_config(cfg, false);
@@ -485,7 +509,7 @@ pub async fn run(book_id: &str, range: Option<&str>, cfg: &Config, title_hint: O
         Err(e) => {
             crate::util::tui_session_release(); // 132l：先还终端，错误打在主屏
             util::clear_progress();
-            eprintln!("  err {}", e);
+            eprintln!("  {RED}err{RST} {}", e);
             return;
         }
     };
@@ -497,7 +521,7 @@ pub async fn run(book_id: &str, range: Option<&str>, cfg: &Config, title_hint: O
         .collect();
     if chs.is_empty() {
         crate::util::tui_session_release(); // 132l：先还终端，错误打在主屏
-        eprintln!("  err 空范围");
+        eprintln!("  {RED}err{RST} 空范围");
         return;
     }
     let title = resolve_title(
@@ -518,11 +542,16 @@ pub async fn run(book_id: &str, range: Option<&str>, cfg: &Config, title_hint: O
     let cloud = crate::workflow::account::cloud_read_progress(book_id)
         .await
         .map(|(item, _)| item);
-    apply_progress_restore(&mut rd, cloud.as_deref(), local.as_ref());
+    apply_progress_restore(
+        &mut rd,
+        cloud.as_deref(),
+        local.as_ref(),
+        &cfg.progress_source,
+    );
     rd.sel = rd.cur;
     rd.need_load = true;
     if let Err(e) = event_loop(&mut rd, &api).await {
-        eprintln!("  err {}", e);
+        eprintln!("  {RED}err{RST} {}", e);
         return;
     }
     let pos = ReadPos {
@@ -639,11 +668,7 @@ fn content_rect(area: Rect, rd: &Reader) -> Rect {
             height: inner.height.saturating_sub(2).max(1),
         }
     } else {
-        let main = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Length(nav_w(area.width)), Constraint::Min(0)])
-            .split(area);
-        let area = main[1];
+        let (_, area) = super::panel::split_h(area); // 134e：共享两栏几何
         let mut inner = area;
         inner.x += 1 + rd.gutter;
         inner.y += 1;
@@ -1614,15 +1639,9 @@ fn draw_img_focus(f: &mut Frame, url: &str, theme: &crate::theme::ThemeColors) {
 /// 普通模式：上=分栏（左目录+右正文），下=3 行帮助栏。
 fn draw_normal(f: &mut Frame, rd: &Reader) {
     // 85：非 zen 去底部 3 行帮助栏，两栏铺满（132i 目录宽随屏宽分档）
-    let main = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Length(nav_w(f.area().width)),
-            Constraint::Min(0),
-        ])
-        .split(f.area());
-    draw_toc(f, rd, main[0]);
-    draw_content(f, rd, main[1]);
+    let (left, right) = super::panel::split_h(f.area()); // 134e：共享两栏几何
+    draw_toc(f, rd, left);
+    draw_content(f, rd, right);
 }
 
 /// zen 模式：全屏四边框（m2998）——title=章题（107⑨：书名挪底框状态行）、
@@ -1830,21 +1849,8 @@ fn toc_start(sel: usize, view: usize, scroll_edge: u32) -> usize {
 
 fn draw_toc(f: &mut Frame, rd: &Reader, area: Rect) {
     let focused = rd.focus == Focus::Nav;
-    // 焦点：粗体青边 + 标题反白底块；非焦点：灰边（m2816 视觉表达打磨）
-    let border = if focused {
-        util::fg_t(rd.theme.border).add_modifier(ratatui::style::Modifier::BOLD)
-    } else {
-        util::fg(DIM)
-    };
-    let title_style = if focused {
-        util::rev(rd.theme.title)
-    } else {
-        util::fg(DIM)
-    };
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(border)
-        .title(Span::styled(" 目录 ", title_style));
+    // 134e：焦点二态框走共享 panel 层（与 navui 同款字节工艺）
+    let block = super::panel::panel_block("目录", focused, &rd.theme);
     let inner_h = area.height.saturating_sub(2) as usize;
     // 视窗（103⑯）：yazi 式边缘带——与正文 ensure_cursor_visible 同一 scroll_edge 语义
     let start = toc_start(rd.sel, inner_h, rd.scroll_edge);
@@ -1864,16 +1870,20 @@ fn draw_toc(f: &mut Frame, rd: &Reader, area: Rect) {
                 "  "
             };
             let title = format!("{}{}", mark, c.title);
-            if i == rd.sel {
-                Line::from(Span::styled(title, util::rev(rd.theme.selected)))
+            // 134e：行三态走共享 toc_line（选中反选/阅读位青/普通 content 或 DIM）
+            let state = if i == rd.sel {
+                super::panel::RowState::Selected
             } else if i == rd.cur {
-                Line::from(Span::styled(title, util::fg_t(rd.theme.title)))
-            } else if focused {
-                // 焦点面板普通行提亮：与非焦点面板（全 DIM）拉开色阶
-                Line::from(Span::styled(title, util::fg_t(rd.theme.content)))
+                super::panel::RowState::Current
             } else {
-                Line::from(Span::styled(title, util::fg(DIM)))
-            }
+                super::panel::RowState::Normal
+            };
+            let base = if focused {
+                util::fg_t(rd.theme.content)
+            } else {
+                util::fg(DIM)
+            };
+            super::panel::toc_line(&title, state, base, &rd.theme)
         })
         .collect();
     f.render_widget(Paragraph::new(lines).block(block), area);
@@ -1890,16 +1900,7 @@ fn dim_line(mut l: Line<'static>) -> Line<'static> {
 /// 右正文面板：边框按焦点高亮，顶行书名·章节·进度。
 fn draw_content(f: &mut Frame, rd: &Reader, area: Rect) {
     let focused = rd.focus == Focus::Content;
-    let border = if focused {
-        util::fg_t(rd.theme.border).add_modifier(ratatui::style::Modifier::BOLD)
-    } else {
-        util::fg(DIM)
-    };
-    let title_style = if focused {
-        util::rev(rd.theme.title)
-    } else {
-        util::fg(DIM)
-    };
+    // 134e：焦点二态框走共享 panel 层
     // 107⑨：框标题=章题（书名挪底框状态行）；状态行进底框，原顶行位置渲染正文
     let ch_title = rd
         .chs
@@ -1922,11 +1923,7 @@ fn draw_content(f: &mut Frame, rd: &Reader, area: Rect) {
             dim_line(l)
         }
     };
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(border)
-        .title(Span::styled(format!(" {} ", ch_title), title_style))
-        .title_bottom(status_line);
+    let block = super::panel::panel_block(&ch_title, focused, &rd.theme).title_bottom(status_line);
     // 非焦点面板整体降权（正文行全 DIM），切换时色阶反转即时可见
     let body_style = if focused {
         util::fg_t(rd.theme.content)
@@ -2239,11 +2236,17 @@ mod tests {
 
     #[test]
     fn nav_w_scales_with_screen() {
-        assert_eq!(nav_w(48), 16, "窄屏收窄");
-        assert_eq!(nav_w(80), 28, "80 列与旧定宽一致");
-        assert_eq!(nav_w(120), 34);
-        assert_eq!(nav_w(200), 40, "超宽封顶");
-        assert!(nav_w(40) < nav_w(80) && nav_w(80) < nav_w(160), "单调");
+        // 134d：改测纯函数 util::nav_width（nav_w 另含终端尺寸与 override，环境相关）
+        use crate::util::nav_width;
+        assert_eq!(nav_width(48, 40, 0), 21, "窄屏竖高 ×1.3");
+        assert_eq!(nav_width(80, 24, 0), 28, "标准比例与旧定宽一致");
+        assert_eq!(nav_width(120, 40, 0), 34, "120 列标准比例");
+        assert_eq!(nav_width(200, 30, 0), 28, "宽扁 ×0.7");
+        assert!(
+            nav_width(48, 40, 0) < nav_width(80, 24, 0),
+            "单调（同比例）"
+        );
+        assert_eq!(nav_width(80, 24, 30), 30, "override 固定");
     }
 
     /// 103 步骤2：content_width 对称吃 gutter（框线 2 + 左右各 g；normal 另扣 nav_w 目录栏）。
@@ -3198,8 +3201,10 @@ mod tests {
         term.draw(|f| draw(f, rd)).unwrap();
         let buf = term.backend().buffer().clone();
         let mut out = Vec::new();
+        // 134e：扫描列与 draw 同源——split_h 左栏宽（80×16 ratio=5 触发宽扁缩窄，不再固定 29）
+        let nav = crate::util::nav_width(80, 16, super::super::panel::nav_override());
         for y in 0..16u16 {
-            let row: String = (29..78u16)
+            let row: String = ((nav + 1)..79u16)
                 .map(|x| buf[(x, y)].symbol().to_string())
                 .collect();
             let row: String = row.chars().filter(|c| !c.is_whitespace()).collect();
@@ -3371,24 +3376,66 @@ mod tests {
         };
         // 云端同章 → 定章 + 本地 scroll 沿用
         let mut rd = Reader::new("t".into(), chs());
-        assert!(apply_progress_restore(&mut rd, Some("a"), Some(&local)));
+        assert!(apply_progress_restore(
+            &mut rd,
+            Some("a"),
+            Some(&local),
+            "auto"
+        ));
         assert_eq!((rd.cur, rd.scroll), (0, 7), "同章用本地 scroll");
         // 云端异章 → 换章 + scroll=0（本地 scroll 属别章）
         let mut rd = Reader::new("t".into(), chs());
-        assert!(apply_progress_restore(&mut rd, Some("c"), Some(&local)));
+        assert!(apply_progress_restore(
+            &mut rd,
+            Some("c"),
+            Some(&local),
+            "auto"
+        ));
         assert_eq!((rd.cur, rd.scroll), (2, 0), "异章 scroll 归零");
         // 云端 item 不在目录 → 回退本地
         let mut rd = Reader::new("t".into(), chs());
-        assert!(!apply_progress_restore(&mut rd, Some("zzz"), Some(&local)));
+        assert!(apply_progress_restore(
+            &mut rd,
+            Some("zzz"),
+            Some(&local),
+            "auto"
+        ));
         assert_eq!((rd.cur, rd.scroll), (0, 7), "云端失配回退本地");
         // 云端无（未登录/失败）→ 回退本地
         let mut rd = Reader::new("t".into(), chs());
-        assert!(!apply_progress_restore(&mut rd, None, Some(&local)));
+        assert!(apply_progress_restore(&mut rd, None, Some(&local), "auto"));
         assert_eq!((rd.cur, rd.scroll), (0, 7), "云端缺省回退本地");
+        // 134a 强制模式：local=本地压制云端（本地 a落第1章带 scroll）
+        let mut rd = Reader::new("t".into(), chs());
+        assert!(apply_progress_restore(
+            &mut rd,
+            Some("c"),
+            Some(&local),
+            "local"
+        ));
+        assert_eq!((rd.cur, rd.scroll), (0, 7), "local 模式本地优先");
+        // cloud=云端压制本地（云端 c 落第3章）
+        let mut rd = Reader::new("t".into(), chs());
+        assert!(apply_progress_restore(
+            &mut rd,
+            Some("c"),
+            Some(&local),
+            "cloud"
+        ));
+        assert_eq!((rd.cur, rd.scroll), (2, 0), "cloud 模式云端优先");
+        // auto 靠前=领先：云端 c(2) 比本地 a(0) 领先 → 云端
+        let mut rd = Reader::new("t".into(), chs());
+        assert!(apply_progress_restore(
+            &mut rd,
+            Some("c"),
+            Some(&local),
+            "auto"
+        ));
+        assert_eq!(rd.cur, 2, "auto 取靠前（领先）");
         // 双无 → 保持初始
         let mut rd = Reader::new("t".into(), chs());
         mk(&mut rd);
-        assert!(!apply_progress_restore(&mut rd, None, None));
+        assert!(!apply_progress_restore(&mut rd, None, None, "auto"));
         assert_eq!((rd.cur, rd.scroll), (0, 0));
     }
 

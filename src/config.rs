@@ -128,9 +128,12 @@ impl Config {
                         "ui_help_examples" => cfg.ui_help_examples = v != "false",
                         "status_book_style" => cfg.ui_status_book_style = v.into(),
                         "mode" => cfg.search_mode = v.into(),
+                        "tui" => cfg.search_tui = v != "false",
+                        "source" => cfg.progress_source = v.into(),
                         "view_mode" => cfg.ui_view_mode = v.into(),
                         "gutter" => cfg.ui_gutter = v.parse().unwrap_or(1),
                         "scroll_edge" => cfg.ui_scroll_edge = v.parse().unwrap_or(25),
+                        "nav_width" => cfg.ui_nav_width = v.parse().unwrap_or(0),
                         "tail_blank" => cfg.ui_tail_blank = v.parse().unwrap_or(1),
                         "anim_frames" => cfg.ui_anim_frames = v.parse().unwrap_or(3),
                         "editor" => cfg.ui_editor = v.into(),
@@ -251,6 +254,13 @@ info_author_count = 20
 # key 搜索选书模式：first=多结果默认取第 1 个（默认）/ pick=列出结果后输入序号
 # 单次 -n <n> flag 优先级最高
 mode = first
+# true=关键词搜索多结果走 TUI 目录（@search:key，向下翻增量加载+右栏 overview）
+# false=回 search.mode 序号逻辑；-n 指定始终直选
+tui = true
+
+[progress]
+# 阅读进度来源优先级：auto=谁更靠前用谁（默认）/ local=本地优先 / cloud=云端优先
+source = auto
 
 [ui]
 # 评论/摘要/相关书作者名截断字数，0=不截断
@@ -266,6 +276,8 @@ view_mode = normal
 gutter = 1
 # 上下滚动边缘区（距上端百分比：25=1/4 屏、33≈1/3 屏；下端对称）
 scroll_edge = 25
+# 目录栏宽度：0=随终端宽高比自动分档（默认）；>0 固定列数
+nav_width = 0
 # 翻页末尾保留空行数（1 或 0）
 tail_blank = 1
 # 过渡动画帧数（0=关闭动画；越大越平滑）
@@ -333,6 +345,15 @@ status =
             issues.push(format!(
                 "search.mode 非法: {}（可用 first/pick）",
                 self.search_mode
+            ));
+        }
+        if self.progress_source != "auto"
+            && self.progress_source != "local"
+            && self.progress_source != "cloud"
+        {
+            issues.push(format!(
+                "progress.source 非法: {}（可用 auto/local/cloud）",
+                self.progress_source
             ));
         }
         if self.catalog_urls.is_empty() {
@@ -537,6 +558,12 @@ pub const KEYS: &[KeyEntry] = &[
     ("search.mode", "mode", "search", Kind::Str, |c| {
         c.search_mode.clone()
     }),
+    ("search.tui", "tui", "search", Kind::Bool, |c| {
+        c.search_tui.to_string()
+    }),
+    ("progress.source", "source", "progress", Kind::Str, |c| {
+        c.progress_source.clone()
+    }),
     ("ui.view_mode", "view_mode", "ui", Kind::Str, |c| {
         c.ui_view_mode.clone()
     }),
@@ -545,6 +572,9 @@ pub const KEYS: &[KeyEntry] = &[
     }),
     ("ui.scroll_edge", "scroll_edge", "ui", Kind::Int, |c| {
         c.ui_scroll_edge.to_string()
+    }),
+    ("ui.nav_width", "nav_width", "ui", Kind::Int, |c| {
+        c.ui_nav_width.to_string()
     }),
     ("ui.tail_blank", "tail_blank", "ui", Kind::Int, |c| {
         c.ui_tail_blank.to_string()
@@ -627,9 +657,20 @@ const CONFIG_HELP: &[(&str, &str, &str)] = &[
         "key 搜索选书模式",
         "first=多结果默认取第 1 个 / pick=列出后输入序号，-n 优先",
     ),
+    (
+        "search.tui",
+        "搜索结果 TUI 开关",
+        "true=多结果走 TUI 目录（默认）/ false=回 search.mode 序号逻辑",
+    ),
+    (
+        "progress.source",
+        "进度来源优先级",
+        "auto=谁更靠前用谁 / local=本地优先 / cloud=云端优先",
+    ),
     ("ui.view_mode", "视图默认模式", "normal=分栏 / zen=全屏四边框；view TUI 内 z 临时切换当次"),
     ("ui.gutter", "正文内边距", "正文/zen/help 距框空格数 1-2，该键默认 1，左右对称"),
     ("ui.scroll_edge", "滚动边缘区", "上下滚动触发光标停驻区距上端百分比：25=1/4 屏，默认、33≈1/3 屏"),
+    ("ui.nav_width", "目录栏宽度", "0=随终端宽高比自动分档（默认）；>0 固定列数"),
     ("ui.tail_blank", "页尾空行", "翻页末尾保留空行数：1 或 0，默认 1"),
     ("ui.anim_frames", "动画帧数", "翻页/滚动过渡帧数：3、0=关闭动画，默认 3"),
     ("ui.status_book_style", "底框书名样式", "复合 token 逗号分隔：颜色 #RRGGBB/命名色 + reverse 反色高亮 + bold/dim；如 #5f87ff,reverse 默认 / cyan,normal"),
@@ -767,10 +808,10 @@ pub fn run_get(key: Option<String>, all: bool) {
         return list_all();
     }
     let Some(k) = key else {
-        return eprintln!("  err 用法: fq config get <key> | fq config get --all");
+        return eprintln!("  {RED}err{RST} 用法: fq config get <key> | fq config get --all");
     };
     if !key_help(&k) {
-        eprintln!("  err 未知键: {k}（get --all 查看全部）");
+        eprintln!("  {RED}err{RST} 未知键: {k}（get --all 查看全部）");
     }
 }
 
@@ -808,7 +849,7 @@ fn list_all() {
 /// 位置式入口 `fq config <key> [value]`（get/set/init 无子命令时兜底）。
 pub fn run_cmd(key: Option<String>, value: Option<String>, force: bool) {
     let Some(k) = key else {
-        eprintln!("  err 用法: fq config get <key>|--all | set <key> <value> | unset <key> | init [--force]");
+        eprintln!("  {RED}err{RST} 用法: fq config get <key>|--all | set <key> <value> | unset <key> | init [--force]");
         return;
     };
     if k == "init" && value.is_none() {
@@ -818,7 +859,7 @@ pub fn run_cmd(key: Option<String>, value: Option<String>, force: bool) {
         Some(v) => set_key(&k, &v),
         None => {
             if !key_help(&k) {
-                eprintln!("  err 未知键: {k}（get --all 查看全部）");
+                eprintln!("  {RED}err{RST} 未知键: {k}（get --all 查看全部）");
             }
         }
     }
@@ -827,7 +868,7 @@ pub fn run_cmd(key: Option<String>, value: Option<String>, force: bool) {
 /// 校验并写入单键；成功打 `  ok` 收据。
 fn set_key(dotted: &str, val: &str) {
     let Some(e) = KEYS.iter().find(|e| e.0 == dotted) else {
-        return eprintln!("  err 未知键: {dotted}（--list 查看全部）");
+        return eprintln!("  {RED}err{RST} 未知键: {dotted}（--list 查看全部）");
     };
     let bad = match e.3 {
         Kind::Int => val.parse::<u64>().is_err(),
@@ -846,7 +887,7 @@ fn set_key(dotted: &str, val: &str) {
     }
     let path = config_dir().join("config.ini");
     if let Err(err) = ini_write(&path, e.1, e.2, val) {
-        return eprintln!("  err {err}");
+        return eprintln!("  {RED}err{RST} {err}");
     }
     crate::emit_line(&format!("{GREEN}ok{RST} {dotted} = {val}"));
 }
@@ -854,11 +895,11 @@ fn set_key(dotted: &str, val: &str) {
 /// 删除键行（恢复代码默认值）。
 fn unset_key(dotted: &str) {
     let Some(e) = KEYS.iter().find(|e| e.0 == dotted) else {
-        return eprintln!("  err 未知键: {dotted}（--list 查看全部）");
+        return eprintln!("  {RED}err{RST} 未知键: {dotted}（--list 查看全部）");
     };
     let path = config_dir().join("config.ini");
     let Ok(text) = fs::read_to_string(&path) else {
-        return eprintln!("  err 配置未设置过: {dotted}");
+        return eprintln!("  {RED}err{RST} 配置未设置过: {dotted}");
     };
     let kept: Vec<&str> = text
         .lines()
@@ -870,12 +911,12 @@ fn unset_key(dotted: &str) {
         })
         .collect();
     if kept.len() == text.lines().count() {
-        return eprintln!("  err 配置未设置过: {dotted}");
+        return eprintln!("  {RED}err{RST} 配置未设置过: {dotted}");
     }
     let mut out = kept.join("\n");
     out.push('\n');
     if let Err(err) = fs::write(&path, out) {
-        return eprintln!("  err {err}");
+        return eprintln!("  {RED}err{RST} {err}");
     }
     crate::emit_line(&format!(
         "{GREEN}ok{RST} {dotted} 已删除（默认 {}）",

@@ -652,7 +652,7 @@ pub async fn shelf_dir_pick(
     let v = match shelf_value(cfg).await {
         Ok(v) => v,
         Err(e) => {
-            eprintln!("  err {e}");
+            eprintln!("  {RED}err{RST} {e}");
             return None;
         }
     };
@@ -660,7 +660,7 @@ pub async fn shelf_dir_pick(
     match pick_candidate(cands, nth) {
         Ok(x) => Some(x),
         Err(e) => {
-            eprintln!("  err {e}");
+            eprintln!("  {RED}err{RST} {e}");
             None
         }
     }
@@ -671,7 +671,7 @@ pub async fn shelf_root_pick(cfg: &Config, nth: Option<usize>) -> Option<(String
     let v = match shelf_value(cfg).await {
         Ok(v) => v,
         Err(e) => {
-            eprintln!("  err {e}");
+            eprintln!("  {RED}err{RST} {e}");
             return None;
         }
     };
@@ -692,7 +692,7 @@ pub async fn shelf_root_pick(cfg: &Config, nth: Option<usize>) -> Option<(String
         let g = match groups.into_iter().nth(n - 1) {
             Some(g) => g,
             None => {
-                eprintln!("  err 第 {n} 个根条目不存在");
+                eprintln!("  {RED}err{RST} 第 {n} 个根条目不存在");
                 return None;
             }
         };
@@ -712,7 +712,7 @@ pub async fn shelf_root_pick(cfg: &Config, nth: Option<usize>) -> Option<(String
         items.push(('/', g.clone(), None));
     }
     if items.is_empty() {
-        eprintln!("  err 书架为空");
+        eprintln!("  {RED}err{RST} 书架为空");
         return None;
     }
     for (i, (mark, label, _)) in items.iter().enumerate() {
@@ -723,7 +723,7 @@ pub async fn shelf_root_pick(cfg: &Config, nth: Option<usize>) -> Option<(String
         }
     }
     if !std::io::stdin().is_terminal() {
-        eprintln!("  err 非交互 · 用 @shelf/组/书名 直达");
+        eprintln!("  {RED}err{RST} 非交互 · 用 @shelf/组/书名 直达");
         return None;
     }
     eprint!("\n  {DIM}输入序号 (1-{}, 0=取消): {RST}", items.len());
@@ -870,35 +870,36 @@ async fn shelf_overview(book_id: &str) -> String {
     if let Some(d) = super::info::detail_json(book_id).await {
         out = super::filetree::net_overview(&d);
     }
-    // 进度：本地优先（退出时写、更新鲜），云端兜底；catalog 定位章号/章题
+    // 进度（134a/m277）：progress.source=auto/local/cloud——auto=谁更靠前（章序大）用谁
     let local = crate::store::read_get(book_id);
     let cloud = cloud_read_progress(book_id).await;
-    let want = local
-        .as_ref()
-        .map(|p| p.item_id.clone())
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            cloud
-                .as_ref()
-                .map(|(i, _)| i.clone())
-                .filter(|s| !s.is_empty())
-        });
+    let source = crate::Config::load().progress_source;
     let mut prog = String::new();
-    if let Some(item) = want {
-        let src = if local.is_some() { "本地" } else { "云端" };
-        let api = crate::api::Client::from_config(&crate::Config::load(), false);
-        if let Ok(chs) = api.fetch_catalog(book_id).await {
-            match chs.iter().position(|c| c.item_id == item) {
-                Some(p) => {
-                    prog = progress_line(Some(p), chs.len(), &chs[p].title, src);
-                }
-                None => {
-                    // 目录里找不到该 item：云端 read_progress 数值兜底
-                    if let Some((_, rp)) = &cloud {
-                        prog = format!("进度\n  第 {rp} 章（{src}）\n");
-                    }
-                }
-            }
+    let api = crate::api::Client::from_config(&crate::Config::load(), false);
+    if let Ok(chs) = api.fetch_catalog(book_id).await {
+        let li = local
+            .as_ref()
+            .filter(|p| !p.item_id.is_empty())
+            .and_then(|p| chs.iter().position(|c| c.item_id == p.item_id));
+        let ci = cloud
+            .as_ref()
+            .filter(|(i, _)| !i.is_empty())
+            .and_then(|(i, _)| chs.iter().position(|c| c.item_id == *i));
+        let chosen: Option<(usize, &str)> = match source.as_str() {
+            "local" => li.map(|l| (l, "本地")).or(ci.map(|c| (c, "云端"))),
+            "cloud" => ci.map(|c| (c, "云端")).or(li.map(|l| (l, "本地"))),
+            _ => match (li, ci) {
+                (Some(l), Some(c)) if l >= c => Some((l, "本地")), // 靠前=领先
+                (_, Some(c)) => Some((c, "云端")),
+                (Some(l), None) => Some((l, "本地")),
+                (None, None) => None,
+            },
+        };
+        if let Some((p, src)) = chosen {
+            prog = progress_line(Some(p), chs.len(), &chs[p].title, src);
+        } else if let Some((_, rp)) = &cloud {
+            // 双方 item 都不在目录：云端 read_progress 数值兜底
+            prog = format!("进度\n  第 {rp} 章（云端）\n");
         }
     }
     if prog.is_empty() {

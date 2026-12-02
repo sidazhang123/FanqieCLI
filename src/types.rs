@@ -117,6 +117,10 @@ pub struct Config {
     /// UI：阅读翻页模式（90/91）：right-left=左右渲染（默认）/ up-down=上下渲染
     /// key 搜索选书模式（99）：first=多结果默认取第 1 个（默认）/ pick=列出后输序号
     pub search_mode: String,
+    /// 134b（m265）：关键词搜索多结果默认走 TUI（@search:key 目录+增量加载+右栏 overview）
+    pub search_tui: bool,
+    /// 134a（m277）：进度来源优先级 auto=谁更靠前用谁（默认）/ local=本地优先 / cloud=云端优先
+    pub progress_source: String,
     /// UI：阅读视图默认模式（89）：normal=分栏（默认）/ zen=全屏四边框（TUI 内 z 临时切换）
     pub ui_view_mode: String,
     /// TUI 主题预设（84）：default=现版配色 / nord / dracula / gruvbox
@@ -125,6 +129,8 @@ pub struct Config {
     pub ui_gutter: usize,
     /// 上下滚动边缘区（103，距上端百分比：25=1/4 屏、33≈1/3；下端对称）
     pub ui_scroll_edge: u32,
+    /// 134d（m265）：目录栏宽度 0=随宽高比自动分档（默认），>0=固定列数
+    pub ui_nav_width: u16,
     /// 翻页末尾保留空行数（103，1 或 0）
     pub ui_tail_blank: usize,
     /// 过渡动画帧数（103，0=关闭）
@@ -226,10 +232,13 @@ impl Default for Config {
             ui_color: true,
             ui_help_examples: false,
             search_mode: "pick".into(),
+            search_tui: true,
+            progress_source: "auto".into(),
             ui_view_mode: "normal".into(),
             ui_theme: "default".into(),
             ui_gutter: 1,
             ui_scroll_edge: 25,
+            ui_nav_width: 0,
             ui_tail_blank: 1,
             ui_anim_frames: 3,
             ui_status_book_style: "#5f87ff,reverse".into(),
