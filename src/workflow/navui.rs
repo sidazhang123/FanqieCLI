@@ -137,6 +137,8 @@ pub trait NavSource {
 pub enum Action {
     /// 134i：鼠标点击定位到条目行
     GotoRow(usize),
+    /// 134l：滚轮/竖滑=内容平移（±行，光标钉屏行不随动）
+    ScrollView(i64),
     None,
     Up,
     Down,
@@ -147,6 +149,22 @@ pub enum Action {
     Cancel,
     Help,
     Close,
+}
+
+/// 134l：内容平移（滚轮/竖滑）——offset clamp 平移，光标保持相对行（钉屏行）。
+fn apply_scroll(offset: &mut usize, cursor: &mut usize, d: i64, view: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let old = *offset;
+    let max = len.saturating_sub(view.max(1));
+    let new = (old as i64 + d).clamp(0, max as i64) as usize;
+    if new == old {
+        return;
+    }
+    let rel = cursor.saturating_sub(old); // 光标屏幕行不变
+    *offset = new;
+    *cursor = (new + rel).min(len - 1);
 }
 
 /// 134i：鼠标事件 → 动作（纯函数，供测试）。
@@ -173,10 +191,10 @@ pub fn mouse_action(
         }
     };
     let act = match m.kind {
-        MouseEventKind::ScrollUp => Some(Action::Up),
-        MouseEventKind::ScrollDown => Some(Action::Down),
-        MouseEventKind::Down(crossterm::event::MouseButton::Left)
-        | MouseEventKind::Drag(crossterm::event::MouseButton::Left) => {
+        // 134l：滚轮=内容平移（直接操纵，不借光标代理——消不应期）
+        MouseEventKind::ScrollUp => Some(Action::ScrollView(-1)),
+        MouseEventKind::ScrollDown => Some(Action::ScrollView(1)),
+        MouseEventKind::Down(crossterm::event::MouseButton::Left) => {
             if let Some(row) = hit_row(m.column, m.row) {
                 // 双击（500ms 内同格）=Enter；否则定位
                 let dbl =
@@ -248,6 +266,9 @@ fn loop_with<S: NavSource>(
     let mut offset = 0usize;
     let mut show_help = false; // 132f：底栏常显条已删，? 开/关帮助
     let mut last_click: Option<(usize, std::time::Instant)> = None; // 134i 双击判定
+    let mut gesture = crate::util::GestureAxis::default(); // 134l 方向检测
+                                                           // 134k：滚动过渡帧数（ui.anim_frames，0/1=关；同 read 克制原则）
+    let anim_frames = crate::Config::load().ui_anim_frames.min(12) as u32;
     loop {
         let entries = match src.entries(&path) {
             Ok(e) => e,
@@ -281,10 +302,34 @@ fn loop_with<S: NavSource>(
             .size()
             .map(|s| s.height.saturating_sub(2 + u16::from(show_help)) as usize)
             .unwrap_or(20);
+        // 134k：视窗滚动过渡——offset 变化走 lerp 帧（大跳>2 屏单帧；连按 input 让位）
+        let off0 = offset; // 上面 draw 用的 offset（动画从可见态平移过去）
         if cursor < offset {
             offset = cursor;
         } else if view > 0 && cursor >= offset + view {
             offset = cursor + 1 - view;
+        }
+        if offset != off0
+            && anim_frames > 1
+            && crate::util::scroll_animateable(off0 as u64, offset as u64, view)
+        {
+            for k in 1..anim_frames {
+                let frame_start = std::time::Instant::now();
+                let o =
+                    crate::util::scroll_lerp(off0 as u64, offset as u64, k, anim_frames) as usize;
+                let _sg = crate::util::sync_begin();
+                if term
+                    .draw(|f| draw(f, &entries, cursor, o, &path, src, th, show_help))
+                    .is_err()
+                {
+                    return None;
+                }
+                drop(_sg);
+                crate::util::frame_sleep(frame_start);
+                if crate::util::input_pending() {
+                    break; // 连按让位——末帧落 offset（外层 draw）
+                }
+            }
         }
         // 132c：联网 overview 预取完成后自动重绘（不按键也刷新 preview）
         let rev0 = src.revision();
@@ -312,14 +357,27 @@ fn loop_with<S: NavSource>(
                 term.size().map(|s| s.height).unwrap_or(24),
                 crate::workflow::panel::nav_override(),
             );
+            // 134l：拖动手势——竖滑=内容平移、横滑=navui 无页忽略；Up 复位
+            if let crossterm::event::MouseEventKind::Drag(crossterm::event::MouseButton::Left) =
+                m.kind
+            {
+                if let Some((crate::util::GestureAxisKind::V, d)) = gesture.feed(m.column, m.row) {
+                    apply_scroll(&mut offset, &mut cursor, -(d as i64), view, entries.len());
+                }
+                continue;
+            }
+            if matches!(m.kind, crossterm::event::MouseEventKind::Down(_)) {
+                gesture.begin(m.column, m.row);
+            }
+            if matches!(m.kind, crossterm::event::MouseEventKind::Up(_)) {
+                gesture.reset();
+            }
             let (act, lc) = mouse_action(&m, nav_w, offset, view, entries.len(), last_click);
             last_click = lc;
             match act {
-                Some(Action::Up) => cursor = cursor.saturating_sub(1),
-                Some(Action::Down) => {
-                    if !entries.is_empty() {
-                        cursor = (cursor + 1).min(entries.len() - 1);
-                    }
+                // 134l：滚轮直接平移内容+光标钉屏行（rel 恒定）
+                Some(Action::ScrollView(d)) => {
+                    apply_scroll(&mut offset, &mut cursor, d, view, entries.len());
                 }
                 Some(Action::GotoRow(r)) => cursor = r,
                 Some(Action::Enter) => match entries.get(cursor) {
@@ -347,6 +405,7 @@ fn loop_with<S: NavSource>(
         match key_action(k.code) {
             Action::None => {}
             Action::GotoRow(r) => cursor = r, // 134i：仅鼠标路径产生（键路径防御）
+            Action::ScrollView(d) => apply_scroll(&mut offset, &mut cursor, d, view, entries.len()),
             Action::Up => cursor = cursor.saturating_sub(1),
             Action::Down => {
                 if !entries.is_empty() {
@@ -574,6 +633,29 @@ mod tests {
     }
 
     #[test]
+    fn apply_scroll_pins_cursor_row() {
+        // 134l：光标钉屏行——平移后 rel（光标屏幕行）不变
+        let (mut off, mut cur) = (0usize, 0usize);
+        apply_scroll(&mut off, &mut cur, 3, 10, 50);
+        assert_eq!((off, cur), (3, 3), "钉屏幕行0：rel=0");
+        let (mut off, mut cur) = (0usize, 4usize);
+        apply_scroll(&mut off, &mut cur, 5, 10, 50);
+        assert_eq!((off, cur), (5, 9), "钉屏幕行4：rel=4");
+        // clamp：max = len - view = 40
+        let (mut off, mut cur) = (38usize, 40usize);
+        apply_scroll(&mut off, &mut cur, 10, 10, 50);
+        assert_eq!(off, 40, "内容底 clamp");
+        // 顶部反向 clamp
+        let (mut off, mut cur) = (2usize, 5usize);
+        apply_scroll(&mut off, &mut cur, -99, 10, 50);
+        assert_eq!((off, cur), (0, 3), "顶部 clamp，rel=3 保持");
+        // 空表
+        let (mut off, mut cur) = (0usize, 0usize);
+        apply_scroll(&mut off, &mut cur, 5, 10, 0);
+        assert_eq!((off, cur), (0, 0));
+    }
+
+    #[test]
     fn mouse_action_scroll_and_click() {
         // 134i：滚动=光标移、左栏点击=定位、双击=Enter、右栏点击=忽略
         use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
@@ -584,10 +666,11 @@ mod tests {
             row: y,
             modifiers: crossterm::event::KeyModifiers::NONE,
         };
+        // 134l：滚轮=内容平移（非光标移动）
         let (a, _) = mouse_action(&mk(MouseEventKind::ScrollUp, 5, 5), 28, 0, 20, 30, None);
-        assert!(matches!(a, Some(Action::Up)));
+        assert!(matches!(a, Some(Action::ScrollView(-1))));
         let (a, _) = mouse_action(&mk(MouseEventKind::ScrollDown, 5, 5), 28, 0, 20, 30, None);
-        assert!(matches!(a, Some(Action::Down)));
+        assert!(matches!(a, Some(Action::ScrollView(1))));
         // 点击左栏第 3 行（y=3 → row=offset+2）
         let (a, lc) = mouse_action(
             &mk(MouseEventKind::Down(MouseButton::Left), 5, 3),

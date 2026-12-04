@@ -580,18 +580,7 @@ async fn event_loop(rd: &mut Reader, api: &Client) -> Result<(), String> {
     res
 }
 
-/// 过渡动画判定（103⑮ 纯函数）：|new-old| ≤ 2 屏才滑动（章跳/大跳瞬切，防千行插值乱跳）。
-fn scroll_animateable(old: u16, new: u16, view: usize) -> bool {
-    let v = (view as i64).max(1) * 2;
-    ((new as i64) - (old as i64)).abs() <= v
-}
-
-/// 过渡插值（103⑮ 纯函数）：第 k/frames 帧的窗口起点（帧 0=old，frames=new）。
-fn scroll_lerp(old: u16, new: u16, k: u32, frames: u32) -> u16 {
-    let (o, n) = (old as i64, new as i64);
-    let v = o + (n - o) * k as i64 / frames.max(1) as i64;
-    v.clamp(0, u16::MAX as i64) as u16
-}
+// 134k：scroll_animateable/scroll_lerp/input_pending/frame_sleep 已抽 util（共享 navui）
 
 // 翻页/滚动过渡帧循环（103⑮，克制）：anim_frames 帧 × 16ms，末帧落 new；
 // 超过 2 屏的大跳（切章、G 等）直接单帧；anim_frames ≤1 由调用方跳过。
@@ -611,21 +600,7 @@ fn draw_frame(
     Ok(())
 }
 
-/// 122② 帧预算：draw 耗时计入 16ms 预算内（原实现 draw 后再睡 16ms → fps<60 卡顿）。
-/// 130 连续翻页：帧间检测排队输入（poll 只查询不消费），有键即让位处理——
-/// 连按时键不再等动画播完（≤16ms 粒度），末帧仍落目标态。
-fn input_pending() -> bool {
-    crossterm::event::poll(std::time::Duration::ZERO).unwrap_or(false)
-}
-
-fn frame_sleep(frame_start: std::time::Instant) {
-    let budget = std::time::Duration::from_millis(16);
-    let used = frame_start.elapsed();
-    if used < budget {
-        std::thread::sleep(budget - used);
-    }
-}
-
+/// 翻页/滚动过渡（103⑮/122② 共享件已抽 util）：帧循环见 animate_scroll。
 fn animate_scroll(
     term: &mut Terminal<CrosstermBackend<&mut Stdout>>,
     rd: &mut Reader,
@@ -635,16 +610,17 @@ fn animate_scroll(
     force: bool,
 ) -> Result<(), String> {
     let view = rd.view_h(height) as usize;
-    if !force && !scroll_animateable(old, new, view) {
+    if !force && !crate::util::scroll_animateable(old as u64, new as u64, view) {
         return draw_frame(term, rd);
     }
     let frames = rd.anim_frames.max(2);
     for k in 1..frames {
         let frame_start = std::time::Instant::now();
-        rd.scroll = scroll_lerp(old, new, k as u32, frames as u32);
+        rd.scroll =
+            crate::util::scroll_lerp(old as u64, new as u64, k as u32, frames as u32) as u16;
         draw_frame(term, rd)?;
-        frame_sleep(frame_start);
-        if input_pending() {
+        crate::util::frame_sleep(frame_start);
+        if crate::util::input_pending() {
             break; // 130：有键排队——中断让位，末帧落 new
         }
     }
@@ -773,8 +749,8 @@ fn animate_page_flip(
         })
         .map_err(|e| e.to_string())?;
         drop(_sg);
-        frame_sleep(frame_start);
-        if input_pending() {
+        crate::util::frame_sleep(frame_start);
+        if crate::util::input_pending() {
             break; // 130：有键排队——中断让位，末帧落 new
         }
     }
@@ -802,6 +778,9 @@ async fn loop_with(
     let mut width: u16 = term.size().map(|s| s.width).unwrap_or(80);
     let mut height: u16 = term.size().map(|s| s.height).unwrap_or(24);
     let mut shown: u16 = rd.scroll; // 上次绘制的窗口起点（103⑮ 过渡动画基准）
+    let mut gesture = crate::util::GestureAxis::default(); // 134l 拖动方向检测
+    let mut h_acc: i32 = 0; // 134l 横滑累计（过半屏宽=翻一页）
+    let mut backlog: std::collections::VecDeque<Event> = std::collections::VecDeque::new(); // 134q 合并挤出的异型事件（保序）
     loop {
         if rd.need_load {
             // 124：正文未就绪先画骨架帧（目录+框+底框已就绪、正文区空）——
@@ -851,7 +830,48 @@ async fn loop_with(
         }
         drop(_full_sg);
         shown = rd.scroll;
-        let ev = event::read().map_err(|e| e.to_string())?;
+        let ev = match backlog.pop_front() {
+            Some(e) => e,
+            None => {
+                let e0 = event::read().map_err(|e| e.to_string())?;
+                // 134q：同批滚轮合并——正文焦点连续滚轮事件 drain 累计，一次
+                // scroll+draw（原逐事件处理 14ms/个 > 事件 3ms 到达 = 队列积压 2s+，
+                // 用户感知「卡」）。异型事件入 backlog 保序（在被吸滚轮之后）。
+                let scroll_dir = |e: &Event| match e {
+                    Event::Mouse(m) => match m.kind {
+                        crossterm::event::MouseEventKind::ScrollUp => Some(-3),
+                        crossterm::event::MouseEventKind::ScrollDown => Some(3),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(d) = scroll_dir(&e0) {
+                    if rd.focus == Focus::Content && !rd.help_shown {
+                        let mut acc = d;
+                        while event::poll(std::time::Duration::ZERO).unwrap_or(false) {
+                            let e = event::read().map_err(|e| e.to_string())?;
+                            let d2 = scroll_dir(&e);
+                            match d2 {
+                                Some(dd) => acc += dd,
+                                None => {
+                                    backlog.push_back(e);
+                                    break;
+                                }
+                            }
+                        }
+                        scroll_by_clamp(rd, acc, height);
+                        match backlog.pop_front() {
+                            Some(e2) => e2,
+                            None => continue,
+                        }
+                    } else {
+                        e0
+                    }
+                } else {
+                    e0
+                }
+            }
+        };
         match ev {
             Event::Resize(w, h) => {
                 width = w;
@@ -868,17 +888,82 @@ async fn loop_with(
                     return Ok(());
                 }
             }
-            // 134i：鼠标/触摸——滚动=焦点键语义、目录点击=跳章、正文点击=半页翻
+            // 134i：鼠标/触摸；134l：滚轮直滚内容、拖动手势竖=平移/横=翻页
             Event::Mouse(m) => {
+                use crossterm::event::{MouseButton, MouseEventKind};
                 let nav = nav_w(width);
                 let toc_rows = rd.view_h(height).saturating_sub(2) as usize;
                 let toc_top = toc_start(rd.sel, toc_rows, rd.scroll_edge);
-                match mouse_read_action(&m, rd.help_shown, toc_top, toc_rows, nav) {
+                // 拖动手势：Down 锚定、Drag 出量、Up 复位
+                if let MouseEventKind::Down(MouseButton::Left) = m.kind {
+                    gesture.begin(m.column, m.row);
+                    h_acc = 0;
+                }
+                if matches!(m.kind, MouseEventKind::Up(_)) {
+                    gesture.reset();
+                    h_acc = 0;
+                }
+                if let MouseEventKind::Drag(MouseButton::Left) = m.kind {
+                    match gesture.feed(m.column, m.row) {
+                        // 竖滑=内容平移（手指下拖 d>0=看上方 → scroll 上移）
+                        Some((crate::util::GestureAxisKind::V, d)) => {
+                            // 134o：竖滑=纯视窗/选择移动，光标钉住、不跨章
+                            if rd.help_shown {
+                                apply_action(Action::HelpScroll(-d as i16), rd, height);
+                            } else if rd.focus == Focus::Nav {
+                                apply_action(Action::SelMove(-d), rd, height); // 目录选择（clamp 不跨章）
+                            } else {
+                                scroll_by_clamp(rd, -d, height); // 正文章内平移
+                            }
+                        }
+                        // 横滑=翻页（左滑=下一页；过半屏宽翻一次并扣减）
+                        Some((crate::util::GestureAxisKind::H, d)) => {
+                            h_acc += d;
+                            // 134n：翻页阈值 半屏→1/4 屏（min 8 列）——移动端 swipe 心智
+                            let half = ((width as i32 / 4).max(8)).min(width as i32 / 2).max(1);
+                            while h_acc.abs() >= half {
+                                let dir = if h_acc > 0 { -1 } else { 1 }; // 右滑=上页、左滑=下页
+                                if apply_action(Action::PageFlip(dir), rd, height) {
+                                    return Ok(());
+                                }
+                                // 扣减半屏：dir=1(左滑下页) 消耗负 acc → 加 half；dir=-1(右滑上页) → 减 half
+                                h_acc += if dir == 1 { half } else { -half };
+                            }
+                        }
+                        None => {}
+                    }
+                    continue;
+                }
+                match mouse_read_action(
+                    &m,
+                    rd.help_shown,
+                    rd.focus == Focus::Nav,
+                    rd.zen,
+                    toc_top,
+                    toc_rows,
+                    nav,
+                    width,
+                ) {
                     MouseRead::Key(code) => {
                         let act = on_key(code, rd, height);
                         if apply_action(act, rd, height) {
                             return Ok(());
                         }
+                    }
+                    // 134m：越区点击=只聚焦（不叠加跳章/翻页）
+                    MouseRead::FocusToc => {
+                        if apply_action(Action::FocusToc, rd, height) {
+                            return Ok(());
+                        }
+                    }
+                    MouseRead::BackContent => {
+                        if apply_action(Action::BackContent, rd, height) {
+                            return Ok(());
+                        }
+                    }
+                    // 134o：滚轮=章内 clamp 直滚、**光标钉住原段**（不走 apply_action 避开切章+sync）
+                    MouseRead::Scroll(d) => {
+                        scroll_by_clamp(rd, d, height);
                     }
                     MouseRead::GotoCh(i) => {
                         if i < rd.chs.len() {
@@ -1399,12 +1484,22 @@ fn sync_cursor_from_view(rd: &mut Reader, height: u16) {
 }
 
 fn scroll_by(rd: &mut Reader, delta: i32, height: u16) {
+    scroll_inner(rd, delta, height, true)
+}
+
+/// 134o：章内滚动（wrap=false）——到章首/章尾 clamp 停住，**永不跨章**。
+/// 鼠标滚轮/手势竖滑用（切章只走翻页类：PageFlip/横滑/tap/键位 <>）。
+fn scroll_by_clamp(rd: &mut Reader, delta: i32, height: u16) {
+    scroll_inner(rd, delta, height, false)
+}
+
+fn scroll_inner(rd: &mut Reader, delta: i32, height: u16, wrap: bool) {
     let view = rd.view_h(height);
     let max = rd.lines.len().saturating_sub(view as usize) as i64;
     let next = (rd.scroll as i64 + delta as i64).clamp(0, max);
     // 仅逐行/半页级滚动到底（含已停在底部）自动进下一章；G 等大跳停在章尾
-    // ⑥ 首行↑：上滚到顶且小幅 → 上一章（落章尾）
-    if delta < 0 && (-delta) as u16 <= view && next == 0 && rd.cur > 0 {
+    // ⑥ 首行↑：上滚到顶且小幅 → 上一章（落章尾）；134o：wrap=false 不跨章
+    if wrap && delta < 0 && (-delta) as u16 <= view && next == 0 && rd.cur > 0 {
         rd.flip_anim = Some((rd.scroll, -1)); // 112③
         rd.cur -= 1;
         rd.scroll = 0;
@@ -1413,7 +1508,7 @@ fn scroll_by(rd: &mut Reader, delta: i32, height: u16) {
         return;
     }
     let small = delta > 0 && delta as i64 <= view as i64;
-    if small && next == max && rd.cur + 1 < rd.chs.len() {
+    if wrap && small && next == max && rd.cur + 1 < rd.chs.len() {
         rd.flip_anim = Some((rd.scroll, 1)); // 112③
         rd.cur += 1;
         rd.scroll = 0;
@@ -1530,15 +1625,24 @@ fn open_editor(rd: &mut Reader) -> Result<(), String> {
 pub(crate) enum MouseRead {
     Key(KeyCode),
     GotoCh(usize),
+    /// 134l：滚轮直滚正文（±行，绕过光标键代理）
+    Scroll(i32),
+    /// 134m：点击越区=只聚焦（不叠加内容操作）
+    FocusToc,
+    BackContent,
     None,
 }
 
+#[allow(clippy::too_many_arguments)] // 134p：四象限+zen+tap 显式参数优于 ctx struct（单点映射函数）
 pub(crate) fn mouse_read_action(
     m: &crossterm::event::MouseEvent,
     help_shown: bool,
+    nav_focus: bool,
+    zen: bool,
     toc_top: usize,
     toc_rows: usize,
     nav_w: u16,
+    width: u16,
 ) -> MouseRead {
     use crossterm::event::{MouseButton, MouseEventKind};
     if help_shown {
@@ -1550,19 +1654,56 @@ pub(crate) fn mouse_read_action(
         };
     }
     match m.kind {
-        MouseEventKind::ScrollUp => MouseRead::Key(KeyCode::Char('k')),
-        MouseEventKind::ScrollDown => MouseRead::Key(KeyCode::Char('j')),
-        MouseEventKind::Down(MouseButton::Left) => {
-            if m.column < nav_w {
-                // 目录区：可视行 → 章（toc_top 起）
-                let row = m.row as usize;
-                if row >= 1 && row - 1 < toc_rows {
-                    MouseRead::GotoCh(toc_top + row - 1)
-                } else {
-                    MouseRead::None
-                }
+        // 134l：滚轮直滚内容——正文=Scroll(±3行)；目录焦点=sel 键（134l-todo 独立视窗后改）
+        MouseEventKind::ScrollUp => {
+            if nav_focus {
+                MouseRead::Key(KeyCode::Char('k'))
             } else {
-                MouseRead::Key(KeyCode::PageDown) // 正文：半页下
+                MouseRead::Scroll(-3)
+            }
+        }
+        MouseEventKind::ScrollDown => {
+            if nav_focus {
+                MouseRead::Key(KeyCode::Char('j'))
+            } else {
+                MouseRead::Scroll(3)
+            }
+        }
+        // 134m 焦点门禁 + 134p tap 翻页：正文/zen 点击=移动端阅读器二分翻页
+        MouseEventKind::Down(MouseButton::Left) => {
+            if zen {
+                // 134p：zen 单栏全屏二分 tap——左半=上一页、右半=下一页
+                return if m.column < width / 2 {
+                    MouseRead::Key(KeyCode::Left)
+                } else {
+                    MouseRead::Key(KeyCode::Right)
+                };
+            }
+            if m.column < nav_w {
+                let row = m.row as usize;
+                let in_rows = row >= 1 && row - 1 < toc_rows;
+                if nav_focus {
+                    // 已聚焦：点行=跳章、框外忽略
+                    if in_rows {
+                        MouseRead::GotoCh(toc_top + row - 1)
+                    } else {
+                        MouseRead::None
+                    }
+                } else {
+                    // 未聚焦：任何目录区点击=只聚焦，不跳章
+                    MouseRead::FocusToc
+                }
+            } else if nav_focus {
+                MouseRead::BackContent // 已在目录：点正文=只聚焦回正文
+            } else {
+                // 134p：正文 tap 二分（移动端阅读器）——左半=上一页、右半=下一页
+                //（PageFlip 整页；半页翻保留给键盘 ./,）
+                let mid = nav_w + (width - nav_w) / 2;
+                if m.column < mid {
+                    MouseRead::Key(KeyCode::Left)
+                } else {
+                    MouseRead::Key(KeyCode::Right)
+                }
             }
         }
         MouseEventKind::Down(MouseButton::Right) => MouseRead::Key(KeyCode::PageUp), // 正文：半页上
@@ -2095,6 +2236,7 @@ fn highlight_lines(rd: &Reader) -> Vec<Line<'static>> {
 
 #[cfg(test)]
 mod tests {
+    use crate::util::{scroll_animateable, scroll_lerp};
     /// 103⑥：页边界/首行末行四触发跨章。
     #[test]
     fn chapter_boundary_triggers() {
@@ -3143,6 +3285,45 @@ mod tests {
     }
 
     #[test]
+    fn scroll_clamp_never_crosses_chapter() {
+        // 134o：滚轮/手势 clamp 版——章首/章尾停住不跨章；wrap 版（键盘）照旧
+        let mut rd = Reader::new(
+            "t".into(),
+            vec![
+                Chapter {
+                    index: 1,
+                    item_id: "a".into(),
+                    title: "一".into(),
+                },
+                Chapter {
+                    index: 2,
+                    item_id: "b".into(),
+                    title: "二".into(),
+                },
+            ],
+        );
+        rd.lines = (0..100).map(|i| Line::from(format!("L{i}"))).collect();
+        let max = 100 - rd.view_h(10) as usize;
+        // 滚到章尾：停住不进下一章
+        scroll_by_clamp(&mut rd, i32::MAX / 2, 10);
+        assert_eq!(rd.scroll as usize, max, "底 clamp");
+        scroll_by_clamp(&mut rd, 1, 10);
+        assert_eq!(rd.cur, 0, "到尾不跨章");
+        assert_eq!(rd.scroll as usize, max, "仍贴底");
+        // 滚回章首：停住不回上一章（cur 已 0 无上章，验证 scroll 停 0 + 光标不动）
+        rd.cursor = 7;
+        scroll_by_clamp(&mut rd, -(i32::MAX / 2), 10);
+        assert_eq!(rd.scroll, 0, "顶 clamp");
+        scroll_by_clamp(&mut rd, -1, 10);
+        assert_eq!(rd.cur, 0, "到首不跨章");
+        assert_eq!(rd.cursor, 7, "滚轮不动光标（钉住原段）");
+        // 对照：wrap 版滚到底再 +1 → 照旧跨章
+        scroll_by(&mut rd, i32::MAX / 2, 10);
+        scroll_by(&mut rd, 1, 10);
+        assert_eq!(rd.cur, 1, "wrap 键盘版照旧跨章");
+    }
+
+    #[test]
     fn focus_toggle_and_zen() {
         let mut rd = Reader::new(
             "t".into(),
@@ -3248,6 +3429,18 @@ mod tests {
         assert!(row_of(&bot, "关闭返回").is_some(), "滚到底底部提示可见");
     }
 
+    /// 134p：单测快捷调用（zen=false、width=80）；zen/tap 新语义直调原函数。
+    fn mra(
+        m: &crossterm::event::MouseEvent,
+        help: bool,
+        nav_focus: bool,
+        toc_top: usize,
+        toc_rows: usize,
+        nav_w: u16,
+    ) -> MouseRead {
+        mouse_read_action(m, help, nav_focus, false, toc_top, toc_rows, nav_w, 80)
+    }
+
     #[test]
     fn mouse_read_action_mapping() {
         // 134i：滚动=k/j、目录点击=跳章、正文左/右击=半页、help 点击=关
@@ -3258,40 +3451,131 @@ mod tests {
             row: y,
             modifiers: crossterm::event::KeyModifiers::NONE,
         };
+        // 134l：正文滚轮=直滚内容（k/j 仅目录焦点）
         assert!(matches!(
-            mouse_read_action(&mk(MouseEventKind::ScrollUp, 50, 5), false, 0, 20, 28),
-            MouseRead::Key(KeyCode::Char('k'))
+            mra(
+                &mk(MouseEventKind::ScrollUp, 50, 5),
+                false,
+                false,
+                0,
+                20,
+                28
+            ),
+            MouseRead::Scroll(-3)
         ));
         assert!(matches!(
-            mouse_read_action(&mk(MouseEventKind::ScrollDown, 50, 5), false, 0, 20, 28),
+            mra(
+                &mk(MouseEventKind::ScrollDown, 50, 5),
+                false,
+                false,
+                0,
+                20,
+                28
+            ),
+            MouseRead::Scroll(3)
+        ));
+        // 目录焦点滚轮=sel 键语义（134l-todo）
+        assert!(matches!(
+            mra(
+                &mk(MouseEventKind::ScrollDown, 50, 5),
+                false,
+                true,
+                0,
+                20,
+                28
+            ),
             MouseRead::Key(KeyCode::Char('j'))
         ));
-        // 目录点击 y=3（行2，top=10）→ 章 12
+        // 134m 四象限：未聚焦点目录=只聚焦；已聚焦点行=跳章；目录焦点点正文=只聚焦回；正文点正文=半页
         assert!(matches!(
-            mouse_read_action(
+            mra(
                 &mk(MouseEventKind::Down(MouseButton::Left), 5, 3),
                 false,
+                false,
+                10,
+                20,
+                28
+            ),
+            MouseRead::FocusToc
+        ));
+        assert!(matches!(
+            mra(
+                &mk(MouseEventKind::Down(MouseButton::Left), 5, 3),
+                false,
+                true,
                 10,
                 20,
                 28
             ),
             MouseRead::GotoCh(12)
         ));
-        // 正文左击 → 半页下
         assert!(matches!(
-            mouse_read_action(
+            mra(
                 &mk(MouseEventKind::Down(MouseButton::Left), 40, 5),
+                false,
+                true,
+                10,
+                20,
+                28
+            ),
+            MouseRead::BackContent
+        ));
+        // 134p：正文 tap 左半(40<54)=上一页
+        assert!(matches!(
+            mra(
+                &mk(MouseEventKind::Down(MouseButton::Left), 40, 5),
+                false,
+                false,
+                10,
+                20,
+                28
+            ),
+            MouseRead::Key(KeyCode::Left)
+        ));
+        // 134p：正文 tap 右半(60≥54)=下一页
+        assert!(matches!(
+            mra(
+                &mk(MouseEventKind::Down(MouseButton::Left), 60, 5),
+                false,
                 false,
                 0,
                 20,
                 28
             ),
-            MouseRead::Key(KeyCode::PageDown)
+            MouseRead::Key(KeyCode::Right)
+        ));
+        // 134p：zen 全屏二分——x=20<40=上页、x=50≥40=下页（直调原函数带 zen）
+        assert!(matches!(
+            mouse_read_action(
+                &mk(MouseEventKind::Down(MouseButton::Left), 20, 5),
+                false,
+                false,
+                true,
+                0,
+                20,
+                28,
+                80
+            ),
+            MouseRead::Key(KeyCode::Left)
+        ));
+        assert!(matches!(
+            mouse_read_action(
+                &mk(MouseEventKind::Down(MouseButton::Left), 50, 5),
+                false,
+                false,
+                true,
+                0,
+                20,
+                28,
+                80
+            ),
+            MouseRead::Key(KeyCode::Right)
         ));
         // 正文右击 → 半页上
         assert!(matches!(
-            mouse_read_action(
+            mra(
                 &mk(MouseEventKind::Down(MouseButton::Right), 40, 5),
+                false,
                 false,
                 0,
                 20,
@@ -3301,20 +3585,33 @@ mod tests {
         ));
         // help 开：点击=关帮助
         assert!(matches!(
-            mouse_read_action(
+            mra(
                 &mk(MouseEventKind::Down(MouseButton::Left), 40, 5),
                 true,
+                false,
                 0,
                 20,
                 28
             ),
             MouseRead::Key(KeyCode::Esc)
         ));
-        // 目录框外行（y=0）忽略
+        // 134m：框外行未聚焦点=聚焦目录；已聚焦点框外=忽略
         assert!(matches!(
-            mouse_read_action(
+            mra(
                 &mk(MouseEventKind::Down(MouseButton::Left), 5, 0),
                 false,
+                false,
+                0,
+                20,
+                28
+            ),
+            MouseRead::FocusToc
+        ));
+        assert!(matches!(
+            mra(
+                &mk(MouseEventKind::Down(MouseButton::Left), 5, 0),
+                false,
+                true,
                 0,
                 20,
                 28
@@ -3415,7 +3712,7 @@ mod tests {
         assert_eq!(scroll_lerp(10, 30, 3, 3), 30);
         assert_eq!(scroll_lerp(10, 30, 1, 3), 16); // 10 + 20/3
         assert_eq!(scroll_lerp(30, 10, 1, 3), 24); // 反向：-20/3 向零取整 -6
-        assert_eq!(scroll_lerp(0, u16::MAX, 4, 4), u16::MAX);
+        assert_eq!(scroll_lerp(0, u64::MAX, 4, 4), u64::MAX);
         // frames=0 防除零 → 视作 1
         assert_eq!(scroll_lerp(0, 9, 0, 0), 0);
     }

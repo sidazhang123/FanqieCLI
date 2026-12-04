@@ -687,6 +687,107 @@ pub fn sync_begin() -> SyncGuard {
     SyncGuard
 }
 
+/// 134l：手势方向轴锁定（触摸/鼠标拖动 Drag 流纯逻辑，供测试）。
+/// Down 后首个有效 Δ 判轴（|Δy|>|Δx|→V、|Δx|>|Δy|→H、相等等下一个），
+/// 锁定后同轴出 delta、异轴丢弃（防斜向抖动混轴）；Up 调 `reset`。
+#[derive(Default, Debug, PartialEq, Eq)]
+pub struct GestureAxis {
+    /// (x, y) 上一个 Drag/锚点
+    last: Option<(i32, i32)>,
+    axis: Option<GestureAxisKind>,
+    /// 134n：锁轴前累计位移（首点方向不可靠——微抖锁错轴=跳行/竖横双触发根因）
+    acc: (i32, i32),
+}
+
+/// 134n：锁轴阈值（累计位移 ≥ 此值才定轴，px）。
+const GESTURE_LOCK_PX: i32 = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GestureAxisKind {
+    /// 上下滑（竖轴）
+    V,
+    /// 左右滑（横轴）
+    H,
+}
+
+impl GestureAxis {
+    /// 手势开始（Down）：锚定起点、清轴、清累计。
+    pub fn begin(&mut self, x: u16, y: u16) {
+        self.last = Some((x as i32, y as i32));
+        self.axis = None;
+        self.acc = (0, 0);
+    }
+
+    /// 手势结束（Up）：复位。
+    pub fn reset(&mut self) {
+        self.last = None;
+        self.axis = None;
+        self.acc = (0, 0);
+    }
+
+    /// 每个 Drag 点喂入。返回 (轴, 该轴位移增量)；锁轴前或退化 Δ 返回 None。
+    /// 134n：先累计位移 ≥ GESTURE_LOCK_PX 再按累计方向锁轴（首点 1-2px 微抖
+    /// 锁错轴 → 后续整段手势量算错轴=跳行/竖横双触发；锁前不输出量）。
+    pub fn feed(&mut self, x: u16, y: u16) -> Option<(GestureAxisKind, i32)> {
+        let (px, py) = self.last?;
+        let (cx, cy) = (x as i32, y as i32);
+        let (dx, dy) = (cx - px, cy - py);
+        self.last = Some((cx, cy));
+        let axis = match self.axis {
+            Some(a) => a,
+            None => {
+                self.acc.0 += dx;
+                self.acc.1 += dy;
+                let (ax, ay) = self.acc;
+                if ax.abs() + ay.abs() < GESTURE_LOCK_PX {
+                    return None; // 未到阈值：不锁轴不输出
+                }
+                if ay.abs() > ax.abs() {
+                    GestureAxisKind::V
+                } else if ax.abs() > ay.abs() {
+                    GestureAxisKind::H
+                } else {
+                    return None; // 精确 45°：不锁，下点再判
+                }
+            }
+        };
+        self.axis = Some(axis);
+        let delta = match axis {
+            GestureAxisKind::V => dy,
+            GestureAxisKind::H => dx,
+        };
+        (delta != 0).then_some((axis, delta))
+    }
+}
+
+/// 134k：过渡可动画判定（103⑮ 原 read 私有，抽共享）——位移 ≤2 屏才动画，大跳单帧。
+pub fn scroll_animateable(old: u64, new: u64, view: usize) -> bool {
+    let v = (view as i64).max(1) * 2;
+    ((new as i64) - (old as i64)).abs() <= v
+}
+
+/// 134k：过渡插值（103⑮ 纯函数）——第 k/frames 帧的窗口起点（0=old，frames=new）。
+pub fn scroll_lerp(old: u64, new: u64, k: u32, frames: u32) -> u64 {
+    // 134k：i128 中间值——u64 极值 * k 不溢出，末帧 k=frames 精确落 new
+    let (o, n) = (old as i128, new as i128);
+    let v = o + (n - o) * k as i128 / frames.max(1) as i128;
+    v.clamp(0, u64::MAX as i128) as u64
+}
+
+/// 134k：帧间排队输入检测（poll 只查不消费）——连按时让位动画（130 思路共享）。
+pub fn input_pending() -> bool {
+    crossterm::event::poll(std::time::Duration::ZERO).unwrap_or(false)
+}
+
+/// 134k：帧预算 sleep——draw 计入 16ms 内，剩余才睡（122② 思路共享）。
+pub fn frame_sleep(frame_start: std::time::Instant) {
+    let budget = std::time::Duration::from_millis(16);
+    let used = frame_start.elapsed();
+    if used < budget {
+        std::thread::sleep(budget - used);
+    }
+}
+
 /// 134d（m265）：目录栏宽度——随终端宽高比缩放的自动分档。
 /// - override > 0：固定列数（config `ui.nav_width`），clamp 到 [12, 宽-20]
 /// - 自动：绝对宽度分档（同 132i 基线）× 宽高比修正——
@@ -715,6 +816,54 @@ pub fn nav_width(total_w: u16, total_h: u16, override_w: u16) -> u16 {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn gesture_axis_lock_and_dedup() {
+        // 134l：竖滑定轴→同轴出量；横滑定轴；斜向 45° 等待；异轴丢弃；复位
+        let mut g = GestureAxis::default();
+        g.begin(10, 10);
+        // 首点 dy=5 > dx=1 → V
+        assert_eq!(g.feed(11, 15), Some((GestureAxisKind::V, 5)));
+        // 异轴（纯横）丢弃，但仍推进 last
+        assert_eq!(g.feed(31, 15), None);
+        // 同轴继续出量（横被锁丢弃后 V 的 y 位移）
+        assert_eq!(g.feed(31, 20), Some((GestureAxisKind::V, 5)));
+        // 斜向等轴时：新手势
+        g.begin(0, 0);
+        assert_eq!(g.feed(5, 5), None); // 45° 不判轴
+        assert_eq!(g.feed(5, 9), Some((GestureAxisKind::V, 4))); // y 胜出定轴
+                                                                 // H 轴
+        let mut g2 = GestureAxis::default();
+        g2.begin(50, 5);
+        assert_eq!(g2.feed(40, 6), Some((GestureAxisKind::H, -10)));
+        assert_eq!(g2.feed(30, 20), Some((GestureAxisKind::H, -10))); // 锁 H：按 x 出量，y 分量忽略
+        assert_eq!(g2.feed(30, 25), None); // 纯竖点在 H 轴下：dx=0 → 无量
+        g2.reset();
+        assert_eq!(g2.feed(1, 1), None); // 复位后无锚点
+    }
+
+    #[test]
+    fn gesture_axis_accumulates_before_lock() {
+        // 134n：锁轴前累计 ≥4px——微抖起手（先竖 2px 再横滑）最终锁 H（跳行/竖横双触发修复）
+        let mut g = GestureAxis::default();
+        g.begin(0, 0);
+        assert_eq!(g.feed(1, 2), None); // 累计 3 < 4：不锁不输出
+        assert_eq!(g.feed(10, 3), Some((GestureAxisKind::H, 9))); // 累计 (11,5) → 横主导锁 H、dx=9
+                                                                  // 锁前多点分步
+        let mut g2 = GestureAxis::default();
+        g2.begin(0, 0);
+        assert_eq!(g2.feed(1, 0), None); // 累计 (1,0) =1
+        assert_eq!(g2.feed(2, 1), None); // 累计 (2,1) =3 <4
+        assert_eq!(g2.feed(5, 1), Some((GestureAxisKind::H, 3))); // 累计 (5,1) 锁 H、dx=3
+                                                                  // 锁前纯竖微抖未到阈值即复位 → 不产生意外竖滚
+        let mut g3 = GestureAxis::default();
+        g3.begin(50, 50);
+        assert_eq!(g3.feed(50, 52), None); // 累计 2 < 4
+        g3.reset();
+        assert_eq!(g3.feed(50, 60), None); // 复位后锚点丢
+    }
+
     #[test]
     fn nav_width_scales_with_aspect_ratio() {
         use super::nav_width;
